@@ -62,8 +62,11 @@ untested; unavailable platforms are likewise untested.
 
 The GitHub Actions workflow also runs install and action smoke tests for:
 
-- the installer script (`install.sh`)
 - provider installs from GitHub release assets
 - system-package installs
 - pinned installs
 - the composite GitHub Action (`action.yml`)
+
+The installer script (`install.sh`) always installs the latest published
+release, so its smoke test (`.github/workflows/install-script.yml`) runs when the
+script changes and after each release has finished uploading assets.

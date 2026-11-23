@@ -1,0 +1,51 @@
+name: Installer script
+
+# install.sh always installs the latest published release, so this runs when the
+# script changes and from release.yaml after GoReleaser has uploaded assets,
+# rather than on every push (which races release publication).
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - install.sh
+      - .github/workflows/install-script.yml
+  pull_request:
+    paths:
+      - install.sh
+      - .github/workflows/install-script.yml
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  installer-script-smoke:
+    name: "installer script smoke (jq: ${{ matrix.jq_mode }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        jq_mode:
+          - present
+          - absent
+    env:
+      GITHUB_AUTH_TOKEN: ${{ github.token }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+    - name: Disable jq
+      if: matrix.jq_mode == 'absent'
+      run: |
+        JQ_PATH="$(command -v jq || true)"
+        if [ -n "$JQ_PATH" ]; then
+          sudo mv "$JQ_PATH" "${JQ_PATH}.disabled"
+        fi
+    - name: Run installer script and verify binary
+      env:
+        HOME: ${{ runner.temp }}/install-script-home
+      run: |
+        mkdir -p "$HOME"
+        sh ./install.sh
+        test -x "$HOME/.local/bin/bin"
+        "$HOME/.local/bin/bin" --version

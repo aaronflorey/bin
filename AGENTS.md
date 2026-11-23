@@ -9,7 +9,7 @@
 - Tool versions and local tasks: `mise.toml`
 - Lint policy: `.golangci.yml`
 - Git hooks: `hk.pkl`
-- CI and smoke tests: `.github/workflows/build.yml`
+- CI and smoke tests: `.github/workflows/build.yml`, `.github/workflows/install-script.yml`
 - Release pipeline: `.github/workflows/release.yaml`, `release-please-config.json`, `.goreleaser.yml`
 - Runtime behavior: `docs/architecture.md`, `docs/cli.md`, `docs/configuration.md`
 - Test workflow: `docs/testing.md`
