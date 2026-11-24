@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
 )
 
@@ -14,12 +15,12 @@ func TestUnixInstallDestinationWithBackslashUsesDefaultPath(t *testing.T) {
 	requestedName := `tool\alias`
 
 	originalRegistry := lifecycleRegistry
-	originalProviderFactory := installProviderFactory
+	originalProviderFactory := newProvider
 	t.Cleanup(func() {
 		lifecycleRegistry = originalRegistry
-		installProviderFactory = originalProviderFactory
+		newProvider = originalProviderFactory
 	})
-	installProviderFactory = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return testFetchProvider{}, nil
 	}
 
@@ -27,13 +28,13 @@ func TestUnixInstallDestinationWithBackslashUsesDefaultPath(t *testing.T) {
 	for mode, strategy := range originalRegistry {
 		registry[mode] = strategy
 	}
-	var got InstallOpts
-	binaryStrategy := registry[installModeBinary]
-	binaryStrategy.install = func(opts InstallOpts) (*InstallResult, error) {
+	var got installParams
+	binaryStrategy := registry[config.InstallModeBinary]
+	binaryStrategy.install = func(opts installParams) (*installResult, error) {
 		got = opts
-		return &InstallResult{Name: requestedName, Version: "1.0.0", Path: opts.Path}, nil
+		return &installResult{Name: requestedName, Version: "1.0.0", Path: opts.Path}, nil
 	}
-	registry[installModeBinary] = binaryStrategy
+	registry[config.InstallModeBinary] = binaryStrategy
 	lifecycleRegistry = registry
 
 	root := newInstallCmd()

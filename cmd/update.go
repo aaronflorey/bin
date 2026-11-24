@@ -3,14 +3,12 @@ package cmd
 import (
 	"errors"
 	"fmt"
-	"sort"
-	"strings"
+	"maps"
+	"slices"
 
-	"github.com/aaronflorey/bin/pkg/assets"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/prompt"
 	"github.com/aaronflorey/bin/pkg/providers"
-	"github.com/aaronflorey/bin/pkg/systempackage"
 	"github.com/caarlos0/log"
 	"github.com/fatih/color"
 	"github.com/hashicorp/go-version"
@@ -18,13 +16,13 @@ import (
 )
 
 type updateCmd struct {
-	cmd           *cobra.Command
-	opts          updateOpts
-	newProvider   providerFactory
-	selectItems   updateSelectionFunc
-	confirm       func(string) error
-	isInteractive func() bool
+	cmd         *cobra.Command
+	opts        updateOpts
+	selectItems updateSelectionFunc
 }
+
+// errSomeUpdatesFailed exits with code 4 after failures were reported.
+var errSomeUpdatesFailed = wrapErrorWithCode(errors.New("some updates failed"), 4)
 
 type updateSelectionFunc func([]availableUpdate) ([]availableUpdate, error)
 
@@ -38,16 +36,8 @@ type updateOpts struct {
 	continueOnError bool
 }
 
-type updateInfo struct{ version, url string }
-
 func newUpdateCmd() *updateCmd {
-	root := &updateCmd{
-		newProvider:   newProviderWithPolicy,
-		selectItems:   selectUpdatesForInteractiveSession,
-		confirm:       prompt.Confirm,
-		isInteractive: prompt.IsInteractive,
-	}
-	// nolint: dupl
+	root := &updateCmd{selectItems: selectUpdatesForInteractiveSession}
 	cmd := &cobra.Command{
 		Use:           "update [binary_path]",
 		Aliases:       []string{"u"},
@@ -56,7 +46,7 @@ func newUpdateCmd() *updateCmd {
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg := config.Get()
-			binsToProcess, explicitVersion, hasExplicitVersion, err := resolveUpdateTargets(cfg.Bins, args)
+			binsToProcess, explicitVersion, err := resolveUpdateTargets(cfg.Bins, args)
 			if err != nil {
 				return err
 			}
@@ -74,11 +64,9 @@ func newUpdateCmd() *updateCmd {
 			var updates []availableUpdate
 			updateFailures := map[*config.Binary]error{}
 			alreadyReportedFailures := map[*config.Binary]bool{}
-			for path, binary := range binsToProcess {
-				if binary == nil || effectiveInstallMode(binary.InstallMode) != installModeBinary {
-					continue
-				}
-				if err := config.CheckBinaryResolved(path); err != nil {
+			for _, path := range slices.Sorted(maps.Keys(binsToProcess)) {
+				binary := binsToProcess[path]
+				if err := checkDirectBinaryResolved(path, binary); err != nil {
 					if !root.opts.continueOnError {
 						return err
 					}
@@ -87,31 +75,27 @@ func newUpdateCmd() *updateCmd {
 				}
 			}
 
-			if hasExplicitVersion {
+			if explicitVersion != "" {
 				updates = collectExplicitVersionUpdates(binsToProcess, explicitVersion)
 			} else {
 				var discoveryFailures map[*config.Binary]error
-				updates, discoveryFailures, err = collectAvailableUpdates(binsToProcess, root.newProvider, root.opts.continueOnError, root.opts.parallelism)
+				updates, discoveryFailures, err = collectAvailableUpdates(binsToProcess, root.opts.continueOnError, root.opts.parallelism)
 				if err != nil {
 					return err
 				}
-				for binary, failure := range discoveryFailures {
-					updateFailures[binary] = failure
-				}
+				maps.Copy(updateFailures, discoveryFailures)
 			}
 
-			if len(args) == 0 && !hasExplicitVersion && !root.opts.yesToUpdate && !root.opts.dryRun && len(updates) > 0 {
+			if len(args) == 0 && explicitVersion == "" && !root.opts.yesToUpdate && !root.opts.dryRun && len(updates) > 0 {
 				updates, err = root.selectItems(updates)
 				if err != nil {
 					return err
 				}
 				if len(updates) == 0 {
-					for _, err := range updateFailures {
-						log.Warnf("%v", err)
-					}
+					warnFailures(updateFailures, nil)
 					log.Infof("No binaries selected for update")
 					if len(updateFailures) > 0 {
-						return wrapErrorWithCode(fmt.Errorf("some updates failed"), 4, "")
+						return errSomeUpdatesFailed
 					}
 					return nil
 				}
@@ -122,106 +106,58 @@ func newUpdateCmd() *updateCmd {
 				return nil
 			}
 			if len(updates) == 0 {
-				for _, err := range updateFailures {
-					log.Warnf("%v", err)
-				}
-				return wrapErrorWithCode(fmt.Errorf("some updates failed"), 4, "")
+				warnFailures(updateFailures, nil)
+				return errSomeUpdatesFailed
 			}
 
 			for _, update := range updates {
-				log.Infof(
-					"%s %s -> %s (%s)",
-					update.binary.Path,
-					color.YellowString(update.binary.Version),
-					color.GreenString(update.info.version),
-					update.info.url,
-				)
+				log.Info(formatUpdateLine(update))
 			}
 
 			if root.opts.dryRun {
-				return wrapErrorWithCode(fmt.Errorf("Updates found, exit (dry-run mode)."), 3, "")
+				return wrapErrorWithCode(fmt.Errorf("Updates found, exit (dry-run mode)."), 3)
 			}
 
-			if len(updates) > 0 && !root.opts.yesToUpdate {
-				if !root.isInteractive() {
+			if !root.opts.yesToUpdate {
+				if !isPromptInteractive() {
 					return fmt.Errorf("update requires --yes or --dry-run in non-interactive mode")
 				}
 
-				for b, err := range updateFailures {
-					log.Warnf("%v", err)
+				warnFailures(updateFailures, nil)
+				for b := range updateFailures {
 					alreadyReportedFailures[b] = true
 				}
 
-				err := root.confirm("Do you want to continue?")
-				if err != nil {
+				if err := confirmPrompt("Do you want to continue?"); err != nil {
 					return err
 				}
 			}
 
-			if err := config.ExecuteHooks(config.GetHooks(config.PreUpdate)); err != nil {
+			if err := config.RunHooks(config.PreUpdate); err != nil {
 				return err
 			}
 
 			for _, update := range updates {
 				b := update.binary
-				ui := update.info
-				strategy := lifecycleForMode(b.InstallMode)
-				fetchOpts := providers.FetchOpts{
-					All:            root.opts.all,
-					AutoSelect:     root.opts.autoSelect,
-					SkipPatchCheck: root.opts.skipPathCheck,
-					Version:        ui.version,
-				}
-				if err := strategy.applyStoredFetch(b, &fetchOpts); err != nil {
-					if root.opts.continueOnError {
-						updateFailures[b] = wrapUpdateFailure(b, err)
-						continue
-					}
-					return err
-				}
-
-				res, err := strategy.install(InstallOpts{
-					URL:                   ui.url,
-					Provider:              b.Provider,
-					Path:                  b.Path,
-					Force:                 true,
-					FetchOpts:             fetchOpts,
-					ResolvePath:           strategy.resolvePath(b),
-					ConfigPath:            b.Path,
-					AllowProviderFallback: b.Provider != "",
-					LogicalName:           b.RemoteName,
-					AppBundle:             b.AppBundle,
-				})
+				res, err := root.applyUpdate(update)
 				if err != nil {
-					compatibilityFailure := effectiveInstallMode(b.InstallMode) == installModeSystemPackage && (errors.Is(err, assets.ErrNoCompatibleFiles) || errors.Is(err, systempackage.ErrIncompatible))
-					if compatibilityFailure {
-						err = fmt.Errorf("latest release no longer exposes a compatible %s package", b.PackageType)
-					}
 					if root.opts.continueOnError {
-						updateFailures[b] = wrapUpdateFailure(b, err)
+						updateFailures[b] = err
 						continue
-					}
-					if compatibilityFailure {
-						return wrapUpdateFailure(b, err)
 					}
 					return err
 				}
 
-				log.Infof("Done updating %s to %s", expandTrackedBinaryPath(b.Path), color.GreenString(res.Version))
+				log.Infof("Done updating %s to %s", b.ExpandedPath(), color.GreenString(res.Version))
 			}
-			for b, err := range updateFailures {
-				if alreadyReportedFailures[b] {
-					continue
-				}
-				log.Warnf("%v", err)
-			}
+			warnFailures(updateFailures, alreadyReportedFailures)
 
-			if err := config.ExecuteHooks(config.GetHooks(config.PostUpdate)); err != nil {
+			if err := config.RunHooks(config.PostUpdate); err != nil {
 				return err
 			}
 
 			if len(updateFailures) > 0 {
-				return wrapErrorWithCode(fmt.Errorf("some updates failed"), 4, "")
+				return errSomeUpdatesFailed
 			}
 
 			return nil
@@ -240,128 +176,138 @@ func newUpdateCmd() *updateCmd {
 	return root
 }
 
-func getLatestVersion(b *config.Binary, p providers.Provider) (*updateInfo, error) {
-	log.Debugf("Checking updates for %s", b.Path)
-	var (
-		releaseInfo *providers.ReleaseInfo
-		err         error
-	)
-	effectiveReleaseTagPrefix := providers.EffectiveReleaseTagPrefix(b.Version, b.ReleaseTagPrefix)
-	if effectiveReleaseTagPrefix != "" {
-		history, historyErr := providers.GetReleaseHistory(p, releaseHistoryPrefixLimit)
-		if historyErr != nil {
-			return nil, fmt.Errorf("Error checking updates for %s, %w", b.Path, historyErr)
+// applyUpdate installs one discovered update. Its errors name the binary.
+func (root *updateCmd) applyUpdate(update availableUpdate) (*installResult, error) {
+	b := update.binary
+	fetchOpts := providers.FetchOpts{
+		All:           root.opts.all,
+		AutoSelect:    root.opts.autoSelect,
+		SkipPathCheck: root.opts.skipPathCheck,
+		Version:       update.release.Version,
+	}
+	if err := applyStoredFetch(b, &fetchOpts); err != nil {
+		return nil, wrapUpdateFailure(b, err)
+	}
+
+	res, err := reinstallStored(b, storedInstallParams(b, update.release.URL, fetchOpts))
+	if err != nil {
+		if b.IsSystemPackage() && isCompatibilityError(err) {
+			err = fmt.Errorf("latest release no longer exposes a compatible %s package: %w", b.PackageType, err)
 		}
-		releaseInfo = providers.SelectReleaseByPrefix(history, effectiveReleaseTagPrefix)
-	} else {
-		releaseInfo, err = p.GetLatestVersion()
+		return nil, wrapUpdateFailure(b, err)
+	}
+	return res, nil
+}
+
+func wrapUpdateFailure(b *config.Binary, err error) error {
+	return fmt.Errorf("update failed for %s: %w", b.Path, err)
+}
+
+func warnFailures(failures map[*config.Binary]error, reported map[*config.Binary]bool) {
+	for b, err := range failures {
+		if !reported[b] {
+			log.Warnf("%v", err)
+		}
+	}
+}
+
+// formatUpdateLine renders "path old -> new (url)" for update and outdated.
+func formatUpdateLine(update availableUpdate) string {
+	return fmt.Sprintf(
+		"%s %s -> %s (%s)",
+		update.binary.Path,
+		color.YellowString(update.binary.Version),
+		color.GreenString(update.release.Version),
+		update.release.URL,
+	)
+}
+
+// isNewerVersion reports whether candidate should replace current. Versions
+// that do not parse as semantic versions are compared as opaque strings, so
+// any different value counts as newer.
+func isNewerVersion(current, candidate string) bool {
+	if current == candidate {
+		return false
+	}
+
+	currentVersion, currentErr := version.NewVersion(current)
+	candidateVersion, candidateErr := version.NewVersion(candidate)
+	if currentErr != nil || candidateErr != nil {
+		return true
+	}
+	return candidateVersion.GreaterThan(currentVersion)
+}
+
+// getLatestVersion returns the release a binary should update to, or nil when
+// it is current, its lane has no release, or the newest release is younger
+// than its minimum age.
+func getLatestVersion(b *config.Binary, p providers.Provider) (*providers.ReleaseInfo, error) {
+	log.Debugf("Checking updates for %s", b.Path)
+	releaseInfo, err := providers.LatestInLane(p, storedLane(b))
+	if errors.Is(err, providers.ErrNoReleaseInLane) {
+		log.Debugf("No release in the lane of %s: %v", b.Path, err)
+		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("Error checking updates for %s, %w", b.Path, err)
 	}
-	if releaseInfo == nil {
-		return nil, nil
-	}
 
 	if err := ensureReleaseAge(p.GetID(), releaseInfo.Version, releaseInfo.PublishedAt, b.MinAgeDays); err != nil {
-		if releaseInfo.PublishedAt != nil {
+		if errors.Is(err, errReleaseTooNew) {
 			log.Infof("Skipping %s update to %s because it is newer than the configured %d day minimum age", b.Path, releaseInfo.Version, b.MinAgeDays)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("Error checking updates for %s, %w", b.Path, err)
 	}
 
-	if b.Version == releaseInfo.Version {
-		return nil, nil
-	}
-
-	bSemver, bSemverErr := version.NewVersion(b.Version)
-	vSemver, vSemverErr := version.NewVersion(releaseInfo.Version)
-	if bSemverErr == nil && vSemverErr == nil && vSemver.LessThanOrEqual(bSemver) {
+	if !isNewerVersion(b.Version, releaseInfo.Version) {
 		return nil, nil
 	}
 
 	log.Debugf("Found new version %s for %s at %s", releaseInfo.Version, b.Path, releaseInfo.URL)
-	return &updateInfo{releaseInfo.Version, releaseInfo.URL}, nil
+	return releaseInfo, nil
 }
 
-func resolveUpdateTargets(allBins map[string]*config.Binary, args []string) (map[string]*config.Binary, string, bool, error) {
-	if len(args) != 1 || !looksLikeUpdateURL(args[0]) {
+func resolveUpdateTargets(allBins map[string]*config.Binary, args []string) (map[string]*config.Binary, string, error) {
+	if len(args) != 1 || !providers.LooksLikeURL(args[0]) {
 		bins, err := resolveBinsToProcess(allBins, args)
-		return bins, "", false, err
+		return bins, "", err
 	}
 
-	normalizedURL, requestedVersion, hasExplicitVersion, err := providers.NormalizeGitHubURL(args[0], "")
-	if err != nil {
-		return nil, "", false, err
-	}
+	resolved := resolveFetchRequest(args[0], "", providers.FetchOpts{})
 
 	bins := map[string]*config.Binary{}
 	for path, b := range allBins {
-		if b.URL == normalizedURL || b.URL == args[0] {
+		if b.URL == resolved.url || b.URL == args[0] {
 			bins[path] = b
 		}
 	}
 	if len(bins) == 0 {
-		return nil, "", false, fmt.Errorf("binary with url %q not found in configuration", args[0])
+		return nil, "", fmt.Errorf("binary with url %q not found in configuration", args[0])
 	}
 
-	return bins, requestedVersion, hasExplicitVersion, nil
-}
-
-func looksLikeUpdateURL(input string) bool {
-	if strings.Contains(input, "://") {
-		return true
-	}
-	lower := strings.ToLower(input)
-	return strings.HasPrefix(lower, "github.com/") ||
-		strings.HasPrefix(lower, "gitlab.com/") ||
-		strings.HasPrefix(lower, "codeberg.org/") ||
-		strings.HasPrefix(lower, "releases.hashicorp.com/")
+	return bins, resolved.requestedVersion, nil
 }
 
 func collectExplicitVersionUpdates(bins map[string]*config.Binary, explicitVersion string) []availableUpdate {
-	paths := make([]string, 0, len(bins))
-	for p := range bins {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-
 	updates := []availableUpdate{}
-	for _, p := range paths {
+	for _, p := range slices.Sorted(maps.Keys(bins)) {
 		b := bins[p]
-		if !shouldUpdateToExplicitVersion(b.Version, explicitVersion) {
+		if !isNewerVersion(b.Version, explicitVersion) {
 			continue
 		}
 
 		updates = append(updates, availableUpdate{
-			binary: b,
-			info: &updateInfo{
-				version: explicitVersion,
-				url:     b.URL,
-			},
+			binary:  b,
+			release: &providers.ReleaseInfo{Version: explicitVersion, URL: b.URL},
 		})
 	}
 
 	return updates
 }
 
-func shouldUpdateToExplicitVersion(currentVersion, explicitVersion string) bool {
-	if currentVersion == explicitVersion {
-		return false
-	}
-
-	currentSemVer, currentErr := version.NewVersion(currentVersion)
-	explicitSemVer, explicitErr := version.NewVersion(explicitVersion)
-	if currentErr == nil && explicitErr == nil {
-		return explicitSemVer.GreaterThan(currentSemVer)
-	}
-
-	return true
-}
-
 func selectUpdatesForInteractiveSession(updates []availableUpdate) ([]availableUpdate, error) {
-	if len(updates) == 0 || !prompt.IsInteractive() {
+	if len(updates) == 0 || !isPromptInteractive() {
 		return updates, nil
 	}
 
@@ -369,26 +315,16 @@ func selectUpdatesForInteractiveSession(updates []availableUpdate) ([]availableU
 	for _, update := range updates {
 		options = append(options, prompt.MultiSelectOption{
 			Value: update.binary.Path,
-			Label: fmt.Sprintf("%s (%s -> %s)", update.binary.Path, update.binary.Version, update.info.version),
+			Label: fmt.Sprintf("%s (%s -> %s)", update.binary.Path, update.binary.Version, update.release.Version),
 		})
 	}
 
-	selectedPaths, err := prompt.SelectMultiple("Select binaries to update", options)
+	selectedPaths, err := selectMultiplePrompt("Select binaries to update", options)
 	if err != nil {
 		return nil, err
 	}
 
-	selected := map[string]struct{}{}
-	for _, path := range selectedPaths {
-		selected[path] = struct{}{}
-	}
-
-	filtered := make([]availableUpdate, 0, len(selectedPaths))
-	for _, update := range updates {
-		if _, ok := selected[update.binary.Path]; ok {
-			filtered = append(filtered, update)
-		}
-	}
-
-	return filtered, nil
+	return slices.DeleteFunc(updates, func(update availableUpdate) bool {
+		return !slices.Contains(selectedPaths, update.binary.Path)
+	}), nil
 }

@@ -43,17 +43,8 @@ func decodeInspectReport(t *testing.T, out string) inspectReport {
 	return report
 }
 
-func TestInspectHasJSONAndProviderFlags(t *testing.T) {
-	cmd := newInspectCmd().cmd
-	if cmd.Flags().Lookup("json") == nil {
-		t.Fatal("expected --json flag to be registered")
-	}
-	if cmd.Flags().Lookup("provider") == nil {
-		t.Fatal("expected --provider flag to be registered")
-	}
-}
-
 func TestInspectJSONReportsResolvedSelection(t *testing.T) {
+	holdNewProvider(t)
 	data := &trackingReadCloser{reader: strings.NewReader("#!/bin/sh\nexit 0\n")}
 	evidence := &assets.ArtifactEvidence{
 		Release: assets.ReleaseEvidence{
@@ -91,7 +82,7 @@ func TestInspectJSONReportsResolvedSelection(t *testing.T) {
 	}
 
 	cmd := newInspectCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "generic", fetchFn: func(opts *providers.FetchOpts) (*providers.File, error) {
 			if !opts.NonInteractive {
 				t.Fatal("inspect must fetch non-interactively")
@@ -103,11 +94,11 @@ func TestInspectJSONReportsResolvedSelection(t *testing.T) {
 				SourceAsset: "tool_1.2.3_linux_amd64.zip",
 				PackagePath: "bin/tool",
 				Evidence:    evidence,
-				DownloadIntegrity: &providers.IntegrityRecord{
+				DownloadIntegrity: &config.IntegrityRecord{
 					Algorithm: "sha256", Expected: "download-expected", Observed: "download-observed",
 					Source: "tool_1.2.3_linux_amd64.zip.sha256", Scope: "download", Result: "verified",
 				},
-				InstalledIntegrity: &providers.IntegrityRecord{
+				InstalledIntegrity: &config.IntegrityRecord{
 					Algorithm: "sha256", Expected: "installed-expected", Observed: "installed-observed",
 					Source: "tool_1.2.3_linux_amd64.zip.sha256", Scope: "installed", Result: "verified",
 				},
@@ -162,15 +153,16 @@ func TestInspectJSONReportsResolvedSelection(t *testing.T) {
 }
 
 func TestInspectJSONReportsStableAmbiguityWithoutPrompting(t *testing.T) {
+	holdNewProvider(t)
 	cmd := newInspectCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "github", fetchFn: func(opts *providers.FetchOpts) (*providers.File, error) {
 			if !opts.NonInteractive {
 				t.Fatal("inspect must not allow interactive ambiguity resolution")
 			}
 			return nil, &assets.ReleaseCandidateResolutionError{
 				Reason:     assets.ReleaseCandidateAmbiguousProduct,
-				Candidates: []string{"tool-cli", "beta-tool"},
+				Candidates: []string{"beta-tool", "tool-cli"},
 			}
 		}}, nil
 	}
@@ -250,13 +242,14 @@ func TestInspectReportsArchiveAmbiguityFromSharedEvidence(t *testing.T) {
 }
 
 func TestInspectKeepsStdoutPureJSON(t *testing.T) {
+	holdNewProvider(t)
 	previousLogger := log.Log
 	var logs bytes.Buffer
 	log.Log = log.New(&logs)
 	t.Cleanup(func() { log.Log = previousLogger })
 
 	cmd := newInspectCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "generic", fetchFn: func(*providers.FetchOpts) (*providers.File, error) {
 			log.Warn("diagnostic from provider")
 			return nil, errors.New("download failed")
@@ -343,9 +336,10 @@ func TestInspectStartupDoesNotCreateLogFile(t *testing.T) {
 }
 
 func TestInspectSurfacesCloseErrorsWithoutCorruptingStdout(t *testing.T) {
+	holdNewProvider(t)
 	data := &trackingReadCloser{reader: strings.NewReader("#!/bin/sh\nexit 0\n"), closeErr: errors.New("close failed")}
 	cmd := newInspectCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "generic", fetchFn: func(*providers.FetchOpts) (*providers.File, error) {
 			return &providers.File{Data: data, Name: "tool", Version: "1.2.3"}, nil
 		}}, nil
@@ -367,13 +361,14 @@ func TestInspectSurfacesCloseErrorsWithoutCorruptingStdout(t *testing.T) {
 }
 
 func TestInspectRedactsIntegritySourceURL(t *testing.T) {
+	holdNewProvider(t)
 	cmd := newInspectCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "generic", fetchFn: func(*providers.FetchOpts) (*providers.File, error) {
 			return &providers.File{
 				Data: strings.NewReader("#!/bin/sh\nexit 0\n"),
 				Name: "tool",
-				DownloadIntegrity: &providers.IntegrityRecord{
+				DownloadIntegrity: &config.IntegrityRecord{
 					Algorithm: "sha256", Expected: "expected", Observed: "observed",
 					Source: "https://user:secret@example.test/tool.sha256?token=abc123#frag",
 					Scope:  "download", Result: "verified",
@@ -444,6 +439,7 @@ func TestInspectIgnoresConfiguredHooksAndDefaultPath(t *testing.T) {
 }
 
 func TestInspectRejectsEffectfulSourcesBeforeProviderWork(t *testing.T) {
+	holdNewProvider(t)
 	cases := []struct {
 		name string
 		args []string
@@ -458,7 +454,7 @@ func TestInspectRejectsEffectfulSourcesBeforeProviderWork(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			constructed := false
 			cmd := newInspectCmd()
-			cmd.newProvider = func(string, string) (providers.Provider, error) {
+			newProvider = func(string, string) (providers.Provider, error) {
 				constructed = true
 				t.Fatal("provider constructed before effectful source rejection")
 				return nil, nil
@@ -479,12 +475,13 @@ func TestInspectRejectsEffectfulSourcesBeforeProviderWork(t *testing.T) {
 }
 
 func TestInspectPreservesTransportPolicy(t *testing.T) {
+	holdNewProvider(t)
 	previous := allowInsecureHTTP
 	allowInsecureHTTP = false
 	t.Cleanup(func() { allowInsecureHTTP = previous })
 
 	cmd := newInspectCmd()
-	cmd.newProvider = newProviderWithPolicy
+	newProvider = newProviderWithPolicy
 
 	out, _, err := runInspectCommand(t, cmd, "--json", "http://user:secret@127.0.0.1:9/tool_1.0.0_linux_amd64?token=abc123#frag")
 	if !errors.Is(err, providers.ErrInsecureHTTP) {
@@ -501,8 +498,9 @@ func TestInspectPreservesTransportPolicy(t *testing.T) {
 }
 
 func TestInspectRedactsURLSecrets(t *testing.T) {
+	holdNewProvider(t)
 	cmd := newInspectCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "generic", fetchFn: func(*providers.FetchOpts) (*providers.File, error) {
 			return nil, errors.New("downloading https://user:secret@example.test/tool?token=abc123&sig=xyz#frag failed")
 		}}, nil
@@ -546,9 +544,10 @@ func TestInspectRedactionHelpers(t *testing.T) {
 }
 
 func TestInspectClosesFetchedDataOnWriteFailure(t *testing.T) {
+	holdNewProvider(t)
 	data := &trackingReadCloser{reader: strings.NewReader("#!/bin/sh\nexit 0\n")}
 	cmd := newInspectCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "generic", fetchFn: func(*providers.FetchOpts) (*providers.File, error) {
 			return &providers.File{Data: data, Name: "tool", Version: "1.2.3"}, nil
 		}}, nil
@@ -565,9 +564,10 @@ func TestInspectClosesFetchedDataOnWriteFailure(t *testing.T) {
 }
 
 func TestInspectRequiresJSONFlag(t *testing.T) {
+	holdNewProvider(t)
 	fetched := false
 	cmd := newInspectCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		fetched = true
 		return fetchBinaryTestProvider{id: "generic", fetchFn: func(*providers.FetchOpts) (*providers.File, error) {
 			return &providers.File{Data: strings.NewReader("data"), Name: "tool"}, nil

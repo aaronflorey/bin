@@ -3,7 +3,7 @@ package assets
 import (
 	"errors"
 	"fmt"
-	"strings"
+	"slices"
 
 	"github.com/aaronflorey/bin/pkg/config"
 )
@@ -38,12 +38,12 @@ func (e *PersistedSelectionError) Error() string {
 
 func (e *PersistedSelectionError) Unwrap() error { return ErrUnavailablePersistedSelection }
 
-// ResolvePersistedSelection applies descriptor constraints before ordinary
+// resolvePersistedSelection applies descriptor constraints before ordinary
 // release resolution, using the same target compatibility rules as installation.
 // CPU and build variants remain deliberate choices and must be present.
-func ResolvePersistedSelection(candidates []ReleaseCandidate, request ReleaseCandidateResolutionRequest, descriptor *config.SelectionDescriptor) (*ReleaseCandidateResolution, error) {
+func resolvePersistedSelection(candidates []ReleaseCandidate, request releaseCandidateResolutionRequest, descriptor *config.SelectionDescriptor) (*releaseCandidateResolution, error) {
 	if descriptor == nil {
-		return ResolveReleaseCandidate(candidates, request)
+		return resolveReleaseCandidate(candidates, request)
 	}
 	if descriptor.LogicalProduct != "" {
 		request.Product = descriptor.LogicalProduct
@@ -54,7 +54,7 @@ func ResolvePersistedSelection(candidates []ReleaseCandidate, request ReleaseCan
 	if descriptor.ArchiveMember != "" {
 		// Prefer recognizable tar/ZIP candidates, but retain opaque names because
 		// payload bytes, not filename extensions, establish member traversal.
-		request.PackagePreferences = append(memberArchiveFormats(candidates), request.PackagePreferences...)
+		request.PackagePreferences = append(availableMemberArchiveFormats(candidates), request.PackagePreferences...)
 	}
 	if descriptor.Target != nil {
 		constraints := selectionTarget(descriptor.Target)
@@ -79,8 +79,8 @@ func ResolvePersistedSelection(candidates []ReleaseCandidate, request ReleaseCan
 		}
 		candidates = matched
 	}
-	resolution, err := ResolveReleaseCandidate(candidates, request)
-	if err != nil && (errors.Is(err, ErrNoEligibleReleaseCandidate) || errors.Is(err, ErrIncompatibleReleaseTarget)) {
+	resolution, err := resolveReleaseCandidate(candidates, request)
+	if err != nil && (errors.Is(err, errNoEligibleReleaseCandidate) || errors.Is(err, errIncompatibleReleaseTarget)) {
 		reason := PersistedSelectionTarget
 		selection := ""
 		if descriptor.Target != nil {
@@ -114,47 +114,32 @@ func DeriveSelectionDescriptor(binary *config.Binary) *config.SelectionDescripto
 }
 
 // StoredSelectionDescriptor returns a cloned recorded descriptor or derives
-// one for a legacy record. It repairs only the old raw-payload descriptor shape
+// one for a legacy record. The product, target and variant of a recorded
+// source asset are derived data: they are read again under the current naming
+// rules, so a descriptor stored by an earlier version keeps matching the
+// releases it was recorded for. It repairs the old raw-payload descriptor shape
 // where the outer asset name was mistakenly persisted as an archive member.
 func StoredSelectionDescriptor(binary *config.Binary) *config.SelectionDescriptor {
 	if binary == nil || binary.SelectionIntent == nil {
 		return DeriveSelectionDescriptor(binary)
 	}
 	descriptor := config.CloneSelectionDescriptor(binary.SelectionIntent)
-	if repaired, ok := repairedNightlyVariant(binary, descriptor.Variant); ok {
-		descriptor.Variant = &repaired
+	if binary.SourceAsset != "" {
+		candidate := describeReleaseCandidate(&Asset{Name: binary.SourceAsset}, "")
+		if product := canonicalProduct(candidate.Product); product != "" {
+			descriptor.LogicalProduct = product
+		}
+		if derived := selectionDescriptorForCandidate(candidate); derived != nil {
+			descriptor.Target = derived.Target
+		}
+		descriptor.Variant = &candidate.Variant
 	}
-	if descriptor.Variant == nil && binary.SourceAsset != "" {
-		variant := describeReleaseCandidate(&Asset{Name: binary.SourceAsset}, "").Variant
-		descriptor.Variant = &variant
-	}
-	if (binary.InstallMode == "" || binary.InstallMode == "binary") && binary.PackagePath == "" && !isArchiveAsset(binary.SourceAsset) {
+	if !binary.IsSystemPackage() && binary.PackagePath == "" && !isArchiveAsset(binary.SourceAsset) {
 		if source, err := normalizeArtifactMemberIdentity(binary.SourceAsset); err == nil && descriptor.ArchiveMember == normalizeArchiveMemberVersionWrapper(source) {
 			descriptor.ArchiveMember = ""
 		}
 	}
 	return descriptor
-}
-
-// repairedNightlyVariant removes a release-specific nightly build that older
-// versions mistakenly persisted as a reusable variant. Require matching
-// evidence from both the stored version and source asset before repairing it.
-func repairedNightlyVariant(binary *config.Binary, stored *string) (string, bool) {
-	if binary == nil || stored == nil || !isNightlyVersionToken(*stored) {
-		return "", false
-	}
-	variant := strings.ToLower(strings.TrimSpace(*stored))
-	version := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(binary.Version), "v"))
-	source := strings.ToLower(binary.SourceAsset)
-	if !strings.HasSuffix(version, "-"+variant) || !containsDelimitedToken(source, variant) {
-		return "", false
-	}
-
-	corrected := describeReleaseCandidate(&Asset{Name: binary.SourceAsset}, "").Variant
-	if corrected == *stored {
-		return "", false
-	}
-	return corrected, true
 }
 
 func selectionDescriptorForCandidate(candidate ReleaseCandidate) *config.SelectionDescriptor {
@@ -172,18 +157,11 @@ func selectionDescriptorForCandidate(candidate ReleaseCandidate) *config.Selecti
 }
 
 func descriptorTarget(target ReleaseTarget) *config.SelectionTarget {
-	result := &config.SelectionTarget{}
-	if value := singleCanonicalValue(target.OS, canonicalOS); value != "" {
-		result.OS = value
-	}
-	if value := singleCanonicalValue(target.Architecture, canonicalArchitecture); value != "" {
-		result.Architecture = value
-	}
-	if value := singleCanonicalValue(target.ABI, canonicalABI); value != "" {
-		result.ABI = value
-	}
-	if value := singleCanonicalValue(target.CPUVariant, canonicalCPUVariant); value != "" {
-		result.CPUVariant = value
+	result := &config.SelectionTarget{
+		OS:           singleCanonicalValue(target.OS, canonicalOS),
+		Architecture: singleCanonicalValue(target.Architecture, canonicalArchitecture),
+		ABI:          singleCanonicalValue(target.ABI, canonicalABI),
+		CPUVariant:   singleCanonicalValue(target.CPUVariant, canonicalCPUVariant),
 	}
 	if *result == (config.SelectionTarget{}) {
 		return nil
@@ -192,9 +170,6 @@ func descriptorTarget(target ReleaseTarget) *config.SelectionTarget {
 }
 
 func selectionTarget(target *config.SelectionTarget) ReleaseTarget {
-	if target == nil {
-		return ReleaseTarget{}
-	}
 	return ReleaseTarget{OS: []string{target.OS}, Architecture: []string{target.Architecture}, ABI: []string{target.ABI}, CPUVariant: []string{target.CPUVariant}}
 }
 
@@ -209,42 +184,26 @@ func candidatesWithPersistedTarget(candidates []ReleaseCandidate, target Release
 	return matched
 }
 
+// persistedTargetMatches requires every fact the descriptor recorded. Unlike
+// release resolution, a recorded CPU variant must be present in the candidate.
 func persistedTargetMatches(actual, required ReleaseTarget) bool {
-	return targetFieldMatches(actual.OS, required.OS, canonicalOS) &&
-		targetFieldMatches(actual.Architecture, required.Architecture, canonicalArchitecture) &&
-		abiMatches(actual.ABI, required.ABI) &&
-		persistedTargetFieldMatches(actual.CPUVariant, required.CPUVariant, canonicalCPUVariant)
-}
-
-func persistedTargetFieldMatches(actual, required []string, canonical func(string) string) bool {
-	requested := canonicalValues(required, canonical)
-	if len(requested) == 0 {
-		return true
-	}
-	available := canonicalValues(actual, canonical)
-	if len(available) == 0 {
-		return false
-	}
-	for value := range requested {
-		if _, ok := available[value]; ok {
-			return true
-		}
-	}
-	return false
+	requestedVariants := canonicalValues(required.CPUVariant, canonicalCPUVariant)
+	return platformFactsMatch(actual, required) &&
+		(len(requestedVariants) == 0 || hasCommonKey(requestedVariants, canonicalValues(actual.CPUVariant, canonicalCPUVariant)))
 }
 
 func singleCanonicalValue(values []string, canonical func(string) string) string {
-	values = mapKeys(canonicalValues(values, canonical))
-	if len(values) != 1 {
+	canonicalized := canonicalValues(values, canonical)
+	if len(canonicalized) != 1 {
 		return ""
 	}
-	return values[0]
+	for value := range canonicalized {
+		return value
+	}
+	return ""
 }
 
 func descriptorTargetSelection(target *config.SelectionTarget) string {
-	if target == nil {
-		return ""
-	}
 	return target.OS + "/" + target.Architecture + "/" + target.ABI + "/" + target.CPUVariant
 }
 
@@ -253,35 +212,21 @@ func persistedSelectionError(reason PersistedSelectionReason, selection string) 
 }
 
 func isArchiveAsset(name string) bool {
-	format := releaseAssetFormat(normalizedAssetBasename(name))
-	return format != "" && format != "standalone"
+	return releaseAssetFormat(normalizedAssetBasename(name)) != "standalone"
 }
 
-func memberArchiveFormats(candidates []ReleaseCandidate) []ReleasePackageFormat {
-	available := make(map[ReleasePackageFormat]struct{}, len(candidates))
-	for _, candidate := range candidates {
-		if isMemberArchiveFormat(candidate.Format) {
-			available[candidate.Format] = struct{}{}
-		}
-	}
-	formats := make([]ReleasePackageFormat, 0, len(available))
-	for _, format := range []ReleasePackageFormat{"tar.gz", "tar.xz", "tar.bz2", "tar", "tgz", "zip"} {
-		if _, ok := available[format]; ok {
-			formats = append(formats, format)
-		}
-	}
-	return formats
-}
-
-func isMemberArchiveFormat(format ReleasePackageFormat) bool {
-	switch format {
-	case "tar.gz", "tar.xz", "tar.bz2", "tar", "tgz", "zip":
-		return true
-	default:
-		return false
-	}
-}
+// memberArchiveFormats lists the archive formats whose members can be
+// selected, in order of preference.
+var memberArchiveFormats = []ReleasePackageFormat{"tar.gz", "tar.xz", "tar.bz2", "tar", "tgz", "zip"}
 
 func isMemberArchiveAsset(name string) bool {
-	return isMemberArchiveFormat(ReleasePackageFormat(releaseAssetFormat(normalizedAssetBasename(name))))
+	return slices.Contains(memberArchiveFormats, ReleasePackageFormat(releaseAssetFormat(normalizedAssetBasename(name))))
+}
+
+// availableMemberArchiveFormats returns the member archive formats present among
+// candidates, in preference order.
+func availableMemberArchiveFormats(candidates []ReleaseCandidate) []ReleasePackageFormat {
+	return slices.DeleteFunc(slices.Clone(memberArchiveFormats), func(format ReleasePackageFormat) bool {
+		return !slices.ContainsFunc(candidates, func(candidate ReleaseCandidate) bool { return candidate.Format == format })
+	})
 }

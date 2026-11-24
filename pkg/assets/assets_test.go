@@ -12,20 +12,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/caarlos0/log"
 )
-
-type mockOSResolver struct {
-	OS                   []string
-	Arch                 []string
-	LibC                 []string
-	OSSpecificExtensions []string
-}
 
 type runnableTestFixture struct {
 	name     string
@@ -39,73 +32,82 @@ func testRunnableFixture(name string) runnableTestFixture {
 	return runnableTestFixture{name: name, contents: "#!/bin/sh\nexit 0\n"}
 }
 
-func (m *mockOSResolver) GetOS() []string {
-	return m.OS
-}
-
-func (m *mockOSResolver) GetArch() []string {
-	return m.Arch
-}
-
-func (m *mockOSResolver) GetLibC() []string {
-	return m.LibC
-}
-
-func (m *mockOSResolver) GetOSSpecificExtensions() []string {
-	return m.OSSpecificExtensions
-}
-
 var (
-	testLinuxAMDResolver   = &mockOSResolver{OS: []string{"linux"}, Arch: []string{"amd64", "x86_64", "x64", "64"}, LibC: []string{"glibc", "gnu"}, OSSpecificExtensions: []string{"AppImage"}}
-	testLinuxMuslResolver  = &mockOSResolver{OS: []string{"linux"}, Arch: []string{"amd64", "x86_64", "x64", "64"}, LibC: []string{"musl"}, OSSpecificExtensions: []string{"AppImage"}}
-	testWindowsAMDResolver = &mockOSResolver{OS: []string{"windows", "win"}, Arch: []string{"amd64", "x86_64", "x64", "64"}, OSSpecificExtensions: []string{"exe"}}
-	testDarwinARMResolver  = &mockOSResolver{OS: []string{"darwin", "macos", "osx"}, Arch: []string{"arm64", "aarch64"}}
+	testLinuxAMD   = hostPlatform{OS: "linux", Arch: "amd64", Libc: "glibc"}
+	testLinuxMusl  = hostPlatform{OS: "linux", Arch: "amd64", Libc: "musl"}
+	testWindowsAMD = hostPlatform{OS: "windows", Arch: "amd64"}
+	testDarwinARM  = hostPlatform{OS: "darwin", Arch: "arm64"}
 )
 
+// useHost makes the package behave as if it ran on platform for the test.
+func useHost(t *testing.T, platform hostPlatform) {
+	t.Helper()
+	original := host
+	host = func() hostPlatform { return platform }
+	t.Cleanup(func() { host = original })
+}
+
+// usePackageManagers makes only the given package types installable for the
+// test.
+func usePackageManagers(t *testing.T, packageTypes ...string) {
+	t.Helper()
+	original := packageManagerAvailable
+	packageManagerAvailable = func(packageType string) bool { return slices.Contains(packageTypes, packageType) }
+	t.Cleanup(func() { packageManagerAvailable = original })
+}
+
 func TestSanitizeName(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
 
 	cases := []struct {
-		in       string
-		v        string
-		out      string
-		resolver platformResolver
+		in  string
+		v   string
+		out string
 	}{
-		{"bin_amd64_linux", "v0.0.1", "bin", testLinuxAMDResolver},
-		{"bin_0.0.1_amd64_linux", "0.0.1", "bin", testLinuxAMDResolver},
-		{"bin_0.0.1_amd64_linux", "v0.0.1", "bin", testLinuxAMDResolver},
-		{"tool-linux-amd64", "v13.2.1", "tool", testLinuxAMDResolver},
-		{"tool-linux64", "tool-1.5", "tool", testLinuxAMDResolver},
-		{"tool-linux-x64", "1.2.0-rc.1", "tool", testLinuxAMDResolver},
-		{"tool-win-x64.exe", "1.2.0-rc.1", "tool.exe", testWindowsAMDResolver},
-		{"bin_0.0.1_Windows_x86_64.exe", "0.0.1", "bin.exe", testWindowsAMDResolver},
-		{"tool-1.1.3-aarch64-apple-darwin", "v1.1.3", "tool", testDarwinARMResolver},
-		{"fff-mcp-x86_64-unknown-linux-gnu", "v0.10.1", "fff-mcp", testLinuxAMDResolver},
-		{"fff-mcp-aarch64-pc-windows-msvc.exe", "v0.10.1", "fff-mcp.exe", testWindowsAMDResolver},
+		{"bin_amd64_linux", "v0.0.1", "bin"},
+		{"bin_0.0.1_amd64_linux", "0.0.1", "bin"},
+		{"bin_0.0.1_amd64_linux", "v0.0.1", "bin"},
+		{"tool-linux-amd64", "v13.2.1", "tool"},
+		{"tool-linux64", "tool-1.5", "tool"},
+		{"tool-linux-x64", "1.2.0-rc.1", "tool"},
+		{"tool-win-x64.exe", "1.2.0-rc.1", "tool.exe"},
+		{"bin_0.0.1_Windows_x86_64.exe", "0.0.1", "bin.exe"},
+		{"tool-1.1.3-aarch64-apple-darwin", "v1.1.3", "tool"},
+		{"fff-mcp-x86_64-unknown-linux-gnu", "v0.10.1", "fff-mcp"},
+		{"fff-mcp-aarch64-pc-windows-msvc.exe", "v0.10.1", "fff-mcp.exe"},
+		{"tool_linux_i686", "", "tool"},
+		{"tool-armhf-linux", "", "tool"},
+		// Words that merely contain a platform name stay in the product.
+		{"tool-mipsy_linux_amd64", "v1.0.0", "tool-mipsy"},
+		{"my-window-manager_linux_amd64", "v1.0.0", "my-window-manager"},
+		{"tool-armor_linux_amd64", "v1.0.0", "tool-armor"},
+		{"gh-apple-notes_darwin_arm64", "v1.0.0", "gh-apple-notes"},
+		{"tool-linuxish", "", "tool-linuxish"},
+		// Rust target triples are removed whole.
+		{"ripgrep-13.0.0-x86_64-unknown-linux-musl.tar.gz", "13.0.0", "ripgrep.tar.gz"},
+		{"mytool-v1.0.0-aarch64-apple-darwin.tar.gz", "v1.0.0", "mytool.tar.gz"},
+		{"fff-mcp-aarch64-pc-windows-msvc", "", "fff-mcp"},
+		// Versions, with the packaging extension and original separators kept.
+		{"tool_1.2.3-beta.1_linux_amd64.tar.gz", "1.2.3-beta.1", "tool.tar.gz"},
+		{"tool-v2.0.0-linux-amd64-static.tar.gz", "v2.0.0", "tool-static.tar.gz"},
+		{"tool_1.0_amd64.deb", "1.0", "tool.deb"},
+		{"Tool_Setup-1.0.0-x64.EXE", "1.0.0", "tool_setup.exe"},
+		{"7zip_linux_amd64", "", "7zip"},
+		// Digit-led product words are not versions.
+		{"tool-2fa_linux_amd64", "", "tool-2fa"},
+		{"mytool-3d_linux_amd64", "1.0.0", "mytool-3d"},
+		{"tool-v2_linux_amd64", "2.1.0", "tool-v2"},
+		{"tool_v1.2.3_linux_amd64", "", "tool"},
+		// Nothing to strip, or nothing left.
+		{"tool", "v1.0.0", "tool"},
+		{"---", "", "---"},
 	}
 
 	for _, c := range cases {
-		resolver = c.resolver
 		if n := SanitizeName(c.in, c.v); n != c.out {
 			t.Fatalf("Error replacing %s: %s does not match %s", c.in, n, c.out)
 		}
 	}
 
-}
-
-func TestValidatePortableName(t *testing.T) {
-	for _, name := range []string{"tool", "tool.exe", "$REMOTE", "name.with.dots"} {
-		if err := ValidatePortableName(name); err != nil {
-			t.Errorf("ValidatePortableName(%q) error = %v", name, err)
-		}
-	}
-
-	for _, name := range []string{"", ".", "..", "...", ".......", "tool/child", `tool\child`, "/tool", `C:tool`, `\\server\share`, "NUL", "aux.txt", "tool.", "tool ", "tool\x00name", "tool:name"} {
-		if err := ValidatePortableName(name); err == nil {
-			t.Errorf("ValidatePortableName(%q) succeeded", name)
-		}
-	}
 }
 
 func TestArchiveMemberLeaf(t *testing.T) {
@@ -142,7 +144,7 @@ func TestProcessURLValidatesArchiveChecksum(t *testing.T) {
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
 
-	result, err := f.ProcessURL(&FilteredAsset{Name: assetName, URL: server.URL}, fmt.Sprintf("%x", expectedHash[:]), true)
+	result, err := f.ProcessURL(&FilteredAsset{Name: assetName, URL: server.URL}, fmt.Sprintf("%x", expectedHash[:]))
 	if err != nil {
 		t.Fatalf("ProcessURL returned error: %v", err)
 	}
@@ -176,7 +178,7 @@ func TestProcessURLRejectsArchiveChecksumMismatch(t *testing.T) {
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
 
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool-linux-amd64.zip", URL: server.URL}, strings.Repeat("0", 64), true)
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool-linux-amd64.zip", URL: server.URL}, strings.Repeat("0", 64))
 	if err == nil {
 		t.Fatal("expected checksum mismatch error")
 	}
@@ -224,7 +226,7 @@ func TestProcessURLReportsByteTransformationEvidence(t *testing.T) {
 
 			f := NewFilter(&FilterOpts{NonInteractive: true})
 			f.repoName = "tool"
-			result, err := f.ProcessURL(&FilteredAsset{Name: tt.assetName, URL: server.URL}, "", false)
+			result, err := f.ProcessURL(&FilteredAsset{Name: tt.assetName, URL: server.URL}, "")
 			if err != nil {
 				t.Fatalf("ProcessURL returned error: %v", err)
 			}
@@ -251,9 +253,7 @@ func TestProcessURLReportsByteTransformationEvidence(t *testing.T) {
 }
 
 func TestProcessURLPreservesNameForTarGzArchives(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
 	archiveData := buildTestTarGzArchive(t, map[string]string{
 		"ripgrep-13.0.0-x86_64-unknown-linux-musl/rg": "#!/bin/sh\nexit 0\n",
@@ -268,7 +268,7 @@ func TestProcessURLPreservesNameForTarGzArchives(t *testing.T) {
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "ripgrep"
 
-	result, err := f.ProcessURL(&FilteredAsset{Name: "ripgrep-13.0.0-x86_64-unknown-linux-musl.tar.gz", URL: server.URL}, fmt.Sprintf("%x", expectedHash[:]), true)
+	result, err := f.ProcessURL(&FilteredAsset{Name: "ripgrep-13.0.0-x86_64-unknown-linux-musl.tar.gz", URL: server.URL}, fmt.Sprintf("%x", expectedHash[:]))
 	if err != nil {
 		t.Fatalf("ProcessURL returned error: %v", err)
 	}
@@ -295,9 +295,7 @@ func TestProcessURLPreservesNameForTarGzArchives(t *testing.T) {
 }
 
 func TestProcessURLSkipsArchiveRootEntry(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
 	var buf bytes.Buffer
 	gzw := gzip.NewWriter(&buf)
@@ -328,7 +326,7 @@ func TestProcessURLSkipsArchiveRootEntry(t *testing.T) {
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "goose"
 
-	result, err := f.ProcessURL(&FilteredAsset{Name: "goose-linux-amd64.tar.gz", URL: server.URL}, "", false)
+	result, err := f.ProcessURL(&FilteredAsset{Name: "goose-linux-amd64.tar.gz", URL: server.URL}, "")
 	if err != nil {
 		t.Fatalf("ProcessURL returned error: %v", err)
 	}
@@ -343,80 +341,6 @@ func TestProcessURLSkipsArchiveRootEntry(t *testing.T) {
 	}
 	if result.PackagePath != "goose" {
 		t.Fatalf("package path = %q, want goose", result.PackagePath)
-	}
-}
-
-func TestProcessZipLogsEntriesRejectedByPackagePath(t *testing.T) {
-	archiveData := buildTestZipArchive(t, map[string]string{
-		"ast-grep": "binary",
-	})
-
-	logs := captureDebugLogs(t)
-	f := NewFilter(&FilterOpts{PackagePath: "pupdate"})
-	_, err := f.processZip("ast-grep", bytes.NewReader(archiveData), "")
-	if err == nil {
-		t.Fatal("expected stale PackagePath to reject all ZIP entries")
-	}
-	if !strings.Contains(err.Error(), "No files found in zip archive") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	output := logs.String()
-	if !strings.Contains(output, `ZIP archive entry "ast-grep": PackagePath match=false`) {
-		t.Fatalf("expected rejected ZIP entry to be logged, got %q", output)
-	}
-}
-
-func TestProcessZipAllowsNonPortableAncillaryMember(t *testing.T) {
-	fixture := testRunnableFixture("tool")
-	archiveData := buildTestZipArchive(t, map[string]string{
-		fixture.name:   fixture.contents,
-		"docs/aux.txt": "documentation",
-	})
-
-	f := NewFilter(&FilterOpts{NonInteractive: true})
-	result, err := f.processZip("tool", bytes.NewReader(archiveData), "")
-	if err != nil {
-		t.Fatalf("processZip returned error: %v", err)
-	}
-	defer func() {
-		if closer, ok := result.Source.(io.Closer); ok {
-			_ = closer.Close()
-		}
-	}()
-	if result.Name != fixture.name {
-		t.Fatalf("unexpected executable name: got %q, want %q", result.Name, fixture.name)
-	}
-}
-
-func TestProcessTarLogsEntriesRejectedByPackagePath(t *testing.T) {
-	archiveData := buildTestTarGzArchive(t, map[string]string{
-		"ast-grep": "binary",
-	})
-
-	gr, err := gzip.NewReader(bytes.NewReader(archiveData))
-	if err != nil {
-		t.Fatalf("failed to open test gzip archive: %v", err)
-	}
-	defer func() {
-		if err := gr.Close(); err != nil {
-			t.Errorf("failed to close test gzip archive: %v", err)
-		}
-	}()
-
-	logs := captureDebugLogs(t)
-	f := NewFilter(&FilterOpts{PackagePath: "pupdate"})
-	_, err = f.processTar("ast-grep", gr, "")
-	if err == nil {
-		t.Fatal("expected stale PackagePath to reject all TAR entries")
-	}
-	if !strings.Contains(err.Error(), "no files found in tar archive") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	output := logs.String()
-	if !strings.Contains(output, `TAR archive entry "ast-grep": PackagePath match=false`) {
-		t.Fatalf("expected rejected TAR entry to be logged, got %q", output)
 	}
 }
 
@@ -497,130 +421,128 @@ func (a args) String() string {
 }
 
 func TestFilterAssets(t *testing.T) {
-	originalResolver := resolver
-	t.Cleanup(func() { resolver = originalResolver })
 	cases := []struct {
 		in       args
 		out      string
-		resolver platformResolver
+		platform hostPlatform
 	}{
 		{args{"bin", []*Asset{
 			{Name: "bin_0.0.1_Linux_x86_64", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.0.1_Linux_x86_64"},
 			{Name: "bin_0.0.1_Linux_i386", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.0.1_Linux_i386"},
 			{Name: "bin_0.0.1_Darwin_x86_64", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.0.1_Darwin_x86_64"},
-		}}, "bin_0.0.1_Linux_x86_64", testLinuxAMDResolver},
+		}}, "bin_0.0.1_Linux_x86_64", testLinuxAMD},
 		{args{"bin", []*Asset{
 			{Name: "bin_0.1.0_Windows_i386.exe", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.1.0_Windows_i386.exe"},
 			{Name: "bin_0.1.0_Linux_x86_64", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.1.0_Linux_x86_64"},
 			{Name: "bin_0.1.0_Darwin_x86_64", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.1.0_Darwin_x86_64"},
-		}}, "bin_0.1.0_Linux_x86_64", testLinuxAMDResolver},
+		}}, "bin_0.1.0_Linux_x86_64", testLinuxAMD},
 		{args{"bin", []*Asset{
 			{Name: "bin_0.1.0_Windows_i386.exe", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.1.0_Windows_i386.exe"},
 			{Name: "bin_0.1.0_Linux_x86_64", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.1.0_Linux_x86_64"},
 			{Name: "bin_0.1.0_Darwin_x86_64", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.1.0_Darwin_x86_64"},
-		}}, "bin_0.1.0_Linux_x86_64", testLinuxAMDResolver},
+		}}, "bin_0.1.0_Linux_x86_64", testLinuxAMD},
 		{args{"tool", []*Asset{
 			{Name: "tool-windows-amd64", URL: "https://downloads.example.test/v13.2.1/binaries/tool-windows-amd64.zip"},
 			{Name: "tool-linux-amd64", URL: "https://downloads.example.test/v13.2.1/binaries/tool-linux-amd64"},
 			{Name: "tool-darwin-amd64", URL: "https://downloads.example.test/v13.2.1/binaries/tool-darwin-amd64"},
-		}}, "tool-linux-amd64", testLinuxAMDResolver},
+		}}, "tool-linux-amd64", testLinuxAMD},
 		{args{"tool", []*Asset{
 			{Name: "tool_freebsd_amd64", URL: "https://example.test/acme/tool/releases/download/3.3.2/tool_freebsd_amd64"},
 			{Name: "tool_linux_amd64", URL: "https://example.test/acme/tool/releases/download/3.3.2/tool_linux_amd64"},
 			{Name: "tool_windows_amd64.exe", URL: "https://example.test/acme/tool/releases/download/3.3.2/tool_windows_amd64.exe"},
-		}}, "tool_linux_amd64", testLinuxAMDResolver},
+		}}, "tool_linux_amd64", testLinuxAMD},
 		{args{"tool", []*Asset{
 			{Name: "tool-win64.exe", URL: "https://example.test/acme/tool/releases/download/tool-1.6/tool-win64.exe"},
 			{Name: "tool-linux64", URL: "https://example.test/acme/tool/releases/download/tool-1.6/tool-linux64"},
 			{Name: "tool-osx-amd64", URL: "https://example.test/acme/tool/releases/download/tool-1.6/tool-osx-amd64"},
-		}}, "tool-linux64", testLinuxAMDResolver},
+		}}, "tool-linux64", testLinuxAMD},
 		{args{"bin", []*Asset{
 			{Name: "bin_0.0.1_Windows_x86_64.exe", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.0.1_Windows_x86_64.exe"},
 			{Name: "bin_0.1.0_Linux_x86_64", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.1.0_Linux_x86_64"},
 			{Name: "bin_0.1.0_Darwin_x86_64", URL: "https://example.test/acme/bin/releases/download/v0.0.1/bin_0.1.0_Darwin_x86_64"},
-		}}, "bin_0.0.1_Windows_x86_64.exe", testWindowsAMDResolver},
+		}}, "bin_0.0.1_Windows_x86_64.exe", testWindowsAMD},
 		{args{"toolset", []*Asset{
 			{Name: "x86_64-linux-toolset-binaries.tar.gz", URL: "https://packages.example.test/api/v4/projects/123/packages/generic/toolset/8.2.0/x86_64-linux-toolset-binaries.tar.gz"},
-		}}, "x86_64-linux-toolset-binaries.tar.gz", testLinuxAMDResolver},
+		}}, "x86_64-linux-toolset-binaries.tar.gz", testLinuxAMD},
 		{args{"tool", []*Asset{
 			{Name: "tool-linux-x64", URL: "https://example.test/acme/tool/releases/download/1.2.0-rc.1/tool-linux-x64"},
 			{Name: "tool-win-x64.exe", URL: "https://example.test/acme/tool/releases/download/1.2.0-rc.1/tool-win-x64.exe"},
-		}}, "tool-linux-x64", testLinuxAMDResolver},
+		}}, "tool-linux-x64", testLinuxAMD},
 		{args{"tool", []*Asset{
 			{Name: "tool-linux-x64", URL: "https://example.test/acme/tool/releases/download/1.2.0-rc.1/tool-linux-x64"},
 			{Name: "tool-win-x64.exe", URL: "https://example.test/acme/tool/releases/download/1.2.0-rc.1/tool-win-x64.exe"},
-		}}, "tool-win-x64.exe", testWindowsAMDResolver},
+		}}, "tool-win-x64.exe", testWindowsAMD},
 		{args{"suite", []*Asset{
 			{Name: "suite-4.7.1-Darwin.dmg", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1-Darwin.dmg"},
 			{Name: "suite-4.7.1-win64.exe", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1-win64.exe"},
 			{Name: "suite-4.7.1-win64.msi", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1-win64.msi"},
 			{Name: "suite-4.7.1.AppImage", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1.AppImage"},
 			{Name: "suite-4.7.1.AppImage.asc", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1.AppImage.asc"},
-		}}, "suite-4.7.1.AppImage", testLinuxAMDResolver},
+		}}, "suite-4.7.1.AppImage", testLinuxAMD},
 		{args{"suite", []*Asset{
 			{Name: "suite-4.7.1-Darwin.dmg", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1-Darwin.dmg"},
 			{Name: "suite-4.7.1-win64.exe", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1-win64.exe"},
 			{Name: "suite-4.7.1-win64.msi", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1-win64.msi"},
 			{Name: "suite-4.7.1.AppImage", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1.AppImage"},
 			{Name: "suite-4.7.1.AppImage.asc", URL: "https://example.test/acme/suite/releases/download/4.7.1/suite-4.7.1.AppImage.asc"},
-		}}, "suite-4.7.1-win64.exe", testWindowsAMDResolver},
+		}}, "suite-4.7.1-win64.exe", testWindowsAMD},
 		{args{"toolset", []*Asset{
 			{Name: "toolset-0.8.2-darwin-amd64.tar.bz2", URL: "https://example.test/acme/toolset/releases/download/v0.8.2/toolset-0.8.2-darwin-amd64.tar.bz2"},
 			{Name: "toolset-0.8.2-linux-amd64.tar.bz2", URL: "https://example.test/acme/toolset/releases/download/v0.8.2/toolset-0.8.2-linux-amd64.tar.bz2"},
 			{Name: "toolset-0.8.2-windows-amd64.zip", URL: "https://example.test/acme/toolset/releases/download/v0.8.2/toolset-0.8.2-windows-amd64.zip"},
-		}}, "toolset-0.8.2-linux-amd64.tar.bz2", testLinuxAMDResolver},
+		}}, "toolset-0.8.2-linux-amd64.tar.bz2", testLinuxAMD},
 		{args{"toolset", []*Asset{
 			{Name: "toolset-0.8.2-darwin-amd64.tar.bz2", URL: "https://example.test/acme/toolset/releases/download/v0.8.2/toolset-0.8.2-darwin-amd64.tar.bz2"},
 			{Name: "toolset-0.8.2-linux-amd64.tar.bz2", URL: "https://example.test/acme/toolset/releases/download/v0.8.2/toolset-0.8.2-linux-amd64.tar.bz2"},
 			{Name: "toolset-0.8.2-windows-amd64.zip", URL: "https://example.test/acme/toolset/releases/download/v0.8.2/toolset-0.8.2-windows-amd64.zip"},
-		}}, "toolset-0.8.2-windows-amd64.zip", testWindowsAMDResolver},
+		}}, "toolset-0.8.2-windows-amd64.zip", testWindowsAMD},
 		{args{"cli", []*Asset{
 			{Name: "cli-tool", URL: ""},
-		}}, "cli-tool", testLinuxAMDResolver},
+		}}, "cli-tool", testLinuxAMD},
 		{args{"mytool", []*Asset{
 			{Name: "mytool-v1.0.0-aarch64-apple-darwin.tar.gz", URL: "https://example.com/mytool-v1.0.0-aarch64-apple-darwin.tar.gz"},
 			{Name: "mytool-v1.0.0-aarch64-apple-darwin.tar.gz.sha256", URL: "https://example.com/mytool-v1.0.0-aarch64-apple-darwin.tar.gz.sha256"},
 			{Name: "mytool-v1.0.0-x86_64-apple-darwin.tar.gz", URL: "https://example.com/mytool-v1.0.0-x86_64-apple-darwin.tar.gz"},
 			{Name: "mytool-v1.0.0-x86_64-apple-darwin.tar.gz.sha256", URL: "https://example.com/mytool-v1.0.0-x86_64-apple-darwin.tar.gz.sha256"},
-		}}, "mytool-v1.0.0-aarch64-apple-darwin.tar.gz", testDarwinARMResolver},
+		}}, "mytool-v1.0.0-aarch64-apple-darwin.tar.gz", testDarwinARM},
 		{args{"mytool", []*Asset{
 			{Name: "mytool-linux-aarch64-musl.zip", URL: "https://example.com/mytool-linux-aarch64-musl.zip"},
 			{Name: "mytool-linux-aarch64.zip", URL: "https://example.com/mytool-linux-aarch64.zip"},
 			{Name: "mytool-macos-aarch64.zip", URL: "https://example.com/mytool-macos-aarch64.zip"},
-		}}, "mytool-macos-aarch64.zip", testDarwinARMResolver},
+		}}, "mytool-macos-aarch64.zip", testDarwinARM},
 		{args{"cli", []*Asset{
 			{Name: "cli-linux-amd64-musl.gz", URL: "https://example.test/cli-linux-amd64-musl.gz"},
 			{Name: "cli-linux-amd64.gz", URL: "https://example.test/cli-linux-amd64.gz"},
 			{Name: "cli-linux-amd64-gnu.gz", URL: "https://example.test/cli-linux-amd64-gnu.gz"},
-		}}, "cli-linux-amd64-gnu.gz", testLinuxAMDResolver},
+		}}, "cli-linux-amd64-gnu.gz", testLinuxAMD},
 		{args{"cli", []*Asset{
 			{Name: "cli-linux-amd64-musl.gz", URL: "https://example.test/cli-linux-amd64-musl.gz"},
 			{Name: "cli-linux-amd64.gz", URL: "https://example.test/cli-linux-amd64.gz"},
 			{Name: "cli-linux-amd64-gnu.gz", URL: "https://example.test/cli-linux-amd64-gnu.gz"},
-		}}, "cli-linux-amd64-musl.gz", testLinuxMuslResolver},
+		}}, "cli-linux-amd64-musl.gz", testLinuxMusl},
 		{args{"cli", []*Asset{
 			{Name: "cli-linux-amd64.gz", URL: "https://example.test/cli-linux-amd64.gz"},
 			{Name: "cli-linux-amd64-musl.gz", URL: "https://example.test/cli-linux-amd64-musl.gz"},
-		}}, "cli-linux-amd64.gz", testLinuxAMDResolver},
+		}}, "cli-linux-amd64.gz", testLinuxAMD},
 		{args{"goreleaser", []*Asset{
 			{Name: "goreleaser_2.15.2_linux_amd64.flatpak", URL: "https://example.test/goreleaser/goreleaser/releases/download/v2.15.2/goreleaser_2.15.2_linux_amd64.flatpak"},
 			{Name: "goreleaser-2.15.2-1-x86_64.pkg.tar.zst", URL: "https://example.test/goreleaser/goreleaser/releases/download/v2.15.2/goreleaser-2.15.2-1-x86_64.pkg.tar.zst"},
 			{Name: "goreleaser_2.15.2_amd64.deb", URL: "https://example.test/goreleaser/goreleaser/releases/download/v2.15.2/goreleaser_2.15.2_amd64.deb"},
 			{Name: "goreleaser_Linux_x86_64.tar.gz", URL: "https://example.test/goreleaser/goreleaser/releases/download/v2.15.2/goreleaser_Linux_x86_64.tar.gz"},
-		}}, "goreleaser_Linux_x86_64.tar.gz", testLinuxAMDResolver},
+		}}, "goreleaser_Linux_x86_64.tar.gz", testLinuxAMD},
 		{args{"wesm/agentsview", []*Asset{
 			{Name: "AgentsView_0.25.0_amd64.AppImage", URL: "https://example.test/wesm/agentsview/releases/download/v0.25.0/AgentsView_0.25.0_amd64.AppImage"},
 			{Name: "agentsview_0.25.0_linux_amd64.tar.gz", URL: "https://example.test/wesm/agentsview/releases/download/v0.25.0/agentsview_0.25.0_linux_amd64.tar.gz"},
 			{Name: "agentsview_0.25.0_windows_amd64.zip", URL: "https://example.test/wesm/agentsview/releases/download/v0.25.0/agentsview_0.25.0_windows_amd64.zip"},
-		}}, "agentsview_0.25.0_linux_amd64.tar.gz", testLinuxAMDResolver},
+		}}, "agentsview_0.25.0_linux_amd64.tar.gz", testLinuxAMD},
 	}
 
 	f := NewFilter(&FilterOpts{SkipScoring: false})
 	for _, c := range cases {
-		resolver = c.resolver
-		if n, err := f.FilterAssets(c.in.repoName, c.in.as, ""); err != nil {
+		useHost(t, c.platform)
+		if n, err := f.FilterAssets(c.in.repoName, c.in.as); err != nil {
 			for _, a := range c.in.as {
-				fmt.Println(a.Name, c.resolver)
+				fmt.Println(a.Name, c.platform)
 			}
 			t.Fatalf("Error filtering assets %v", err)
 		} else if n.Name != c.out {
@@ -631,28 +553,26 @@ func TestFilterAssets(t *testing.T) {
 }
 
 func TestFilterAssetsSelect(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
 
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 	isInteractive = func() bool { return true }
 	// selectOption should NOT be called when autoSelect matches a candidate
-	selectOption = func(msg string, opts []fmt.Stringer) (interface{}, error) {
+	selectOption = func(msg string, opts []string) (int, error) {
 		t.Fatal("selectOption should not be called when autoSelect matches a candidate")
-		return nil, nil
+		return 0, nil
 	}
 
-	f := NewFilter(&FilterOpts{})
+	f := NewFilter(&FilterOpts{AutoSelect: "tool-linux-amd64"})
 	result, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64", URL: "https://example.test/tool-linux-amd64"},
 		{Name: "tool-linux-amd64.gz", URL: "https://example.test/tool-linux-amd64.gz"},
-	}, "tool-linux-amd64")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -687,24 +607,20 @@ func TestContainsDelimitedToken(t *testing.T) {
 }
 
 func TestCompatibleAssetsWithoutProductName(t *testing.T) {
-	originalResolver := resolver
-	t.Cleanup(func() { resolver = originalResolver })
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	compatible := NewFilter(&FilterOpts{}).CompatibleAssets([]*Asset{
 		{Name: "aarch64-apple-darwin.tar.gz"},
 		{Name: "x86_64-apple-darwin.tar.gz"},
 		{Name: "aarch64-unknown-linux-gnu.tar.gz"},
-	}, "")
-	if len(compatible) != 1 || compatible[0].Name != "aarch64-apple-darwin.tar.gz" {
+	})
+	if len(compatible) != 1 || compatible[0] != "aarch64-apple-darwin.tar.gz" {
 		t.Fatalf("unexpected compatible assets: %+v", compatible)
 	}
 }
 
 func TestFilterAssetsSelectsFFFExecutableProduct(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	assets := []*Asset{
 		{Name: "aarch64-apple-darwin.dylib"},
@@ -718,7 +634,7 @@ func TestFilterAssetsSelectsFFFExecutableProduct(t *testing.T) {
 	}
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
-	result, err := f.FilterAssets("fff", assets, "")
+	result, err := f.FilterAssets("fff", assets)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -726,16 +642,14 @@ func TestFilterAssetsSelectsFFFExecutableProduct(t *testing.T) {
 		t.Fatalf("unexpected selected asset: %s", result.Name)
 	}
 
-	compatible := NewFilter(&FilterOpts{SkipScoring: true}).CompatibleAssets(assets, "")
-	if len(compatible) != 1 || compatible[0].Name != "fff-mcp-aarch64-apple-darwin" {
+	compatible := NewFilter(&FilterOpts{SkipScoring: true}).CompatibleAssets(assets)
+	if len(compatible) != 1 || compatible[0] != "fff-mcp-aarch64-apple-darwin" {
 		t.Fatalf("unexpected --all candidates: %+v", compatible)
 	}
 }
 
 func TestFilterAssetsResolvesAgentsViewDarwinBeforeFormatPreference(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	intended := &Asset{Name: "AgentsView_0.25.0_darwin_arm64.tar.gz"}
 	assets := []*Asset{
@@ -746,7 +660,7 @@ func TestFilterAssetsResolvesAgentsViewDarwinBeforeFormatPreference(t *testing.T
 	}
 
 	for _, candidates := range [][]*Asset{assets, {intended, assets[2], assets[1], assets[0]}} {
-		result, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("wesm/agentsview", candidates, "")
+		result, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("wesm/agentsview", candidates)
 		if err != nil {
 			t.Fatalf("FilterAssets returned error: %v", err)
 		}
@@ -757,9 +671,7 @@ func TestFilterAssetsResolvesAgentsViewDarwinBeforeFormatPreference(t *testing.T
 }
 
 func TestFilterAssetsSelectRejectsIncompatibleAndUnknownCandidates(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	assets := []*Asset{
 		{Name: "AgentsView_0.25.0_amd64.AppImage"},
@@ -768,29 +680,28 @@ func TestFilterAssetsSelectRejectsIncompatibleAndUnknownCandidates(t *testing.T)
 	}
 	for _, tc := range []struct {
 		selection string
-		want      error
+		reason    ReleaseCandidateResolutionReason
 	}{
-		{selection: "AgentsView_0.25.0_amd64.AppImage", want: ErrIncompatibleReleaseTarget},
-		{selection: "AgentsView_0.25.0_darwin_arm64.dylib", want: ErrInvalidReleaseCandidateSelection},
+		{selection: "AgentsView_0.25.0_amd64.AppImage", reason: ReleaseCandidateIncompatible},
+		{selection: "AgentsView_0.25.0_darwin_arm64.dylib", reason: ReleaseCandidateInvalidSelection},
 	} {
-		_, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("wesm/agentsview", assets, tc.selection)
-		if !errors.Is(err, tc.want) {
-			t.Fatalf("select %q error = %v, want %v", tc.selection, err, tc.want)
+		_, err := NewFilter(&FilterOpts{NonInteractive: true, AutoSelect: tc.selection}).FilterAssets("wesm/agentsview", assets)
+		var resolutionErr *ReleaseCandidateResolutionError
+		if !errors.As(err, &resolutionErr) || resolutionErr.Reason != tc.reason {
+			t.Fatalf("select %q error = %v, want reason %q", tc.selection, err, tc.reason)
 		}
 	}
 }
 
 func TestFilterAssetsDoesNotScoreRepeatedTargetAliases(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
 	assets := []*Asset{
 		{Name: "tool-linux-amd64.tar.gz"},
 		{Name: "tool-linux-x86_64-x64-64bit.tar.gz"},
 	}
 	for _, candidates := range [][]*Asset{assets, {assets[1], assets[0]}} {
-		_, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("tool", candidates, "")
+		_, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("tool", candidates)
 		if err == nil || !strings.Contains(err.Error(), "multiple matches") {
 			t.Fatalf("FilterAssets error = %v, want an ambiguity", err)
 		}
@@ -798,14 +709,12 @@ func TestFilterAssetsDoesNotScoreRepeatedTargetAliases(t *testing.T) {
 }
 
 func TestFilterAssetsResolvesProductBeforeStandaloneFormat(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	result, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("agentsview", []*Asset{
 		{Name: "agentsview-helper-darwin-arm64"},
 		{Name: "agentsview-darwin-arm64.tar.gz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("FilterAssets returned error: %v", err)
 	}
@@ -815,27 +724,25 @@ func TestFilterAssetsResolvesProductBeforeStandaloneFormat(t *testing.T) {
 }
 
 func TestFilterAssetsAllRetainsCompatiblePackageFormats(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 	isInteractive = func() bool { return true }
-	selectOption = func(_ string, options []fmt.Stringer) (interface{}, error) {
-		if len(options) != 2 || options[0].String() != "tool-linux-amd64.tar.gz" || options[1].String() != "tool-linux-amd64.zip" {
+	selectOption = func(_ string, options []string) (int, error) {
+		if len(options) != 2 || options[0] != "tool-linux-amd64.tar.gz" || options[1] != "tool-linux-amd64.zip" {
 			t.Fatalf("--all options = %v, want both compatible formats", options)
 		}
-		return options[1], nil
+		return 1, nil
 	}
 
 	result, err := NewFilter(&FilterOpts{SkipScoring: true}).FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64.zip"},
 		{Name: "tool-linux-amd64.tar.gz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("FilterAssets returned error: %v", err)
 	}
@@ -845,27 +752,25 @@ func TestFilterAssetsAllRetainsCompatiblePackageFormats(t *testing.T) {
 }
 
 func TestFilterAssetsAllKeepsOnlyCurrentTargetInstallableCandidates(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 	isInteractive = func() bool { return true }
-	selectOption = func(_ string, options []fmt.Stringer) (interface{}, error) {
+	selectOption = func(_ string, options []string) (int, error) {
 		want := []string{"alpha-darwin-arm64.tar.gz", "beta-darwin-arm64.zip", "helper.tar.gz"}
 		if len(options) != len(want) {
 			t.Fatalf("--all options = %v, want %v", options, want)
 		}
 		for i, name := range want {
-			if options[i].String() != name {
+			if options[i] != name {
 				t.Fatalf("--all option %d = %q, want %q", i, options[i], name)
 			}
 		}
-		return options[0], nil
+		return 0, nil
 	}
 
 	result, err := NewFilter(&FilterOpts{SkipScoring: true}).FilterAssets("tool", []*Asset{
@@ -878,7 +783,7 @@ func TestFilterAssetsAllKeepsOnlyCurrentTargetInstallableCandidates(t *testing.T
 		{Name: "tool-darwin-arm64.AppImage"},
 		{Name: "tool-darwin-arm64.tar.gz.sha256"},
 		{Name: "tool-darwin-arm64.dylib"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("FilterAssets returned error: %v", err)
 	}
@@ -888,24 +793,20 @@ func TestFilterAssetsAllKeepsOnlyCurrentTargetInstallableCandidates(t *testing.T
 }
 
 func TestCompatibleAssetsRejectsFormatImpliedWrongTargets(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	compatible := NewFilter(&FilterOpts{SkipScoring: true}).CompatibleAssets([]*Asset{
 		{Name: "AgentsView_0.25.0_amd64.AppImage"},
 		{Name: "AgentsView_0.25.0_windows_arm64.exe"},
 		{Name: "AgentsView_0.25.0_darwin_arm64.tar.gz"},
-	}, "")
-	if len(compatible) != 1 || compatible[0].Name != "AgentsView_0.25.0_darwin_arm64.tar.gz" {
+	})
+	if len(compatible) != 1 || compatible[0] != "AgentsView_0.25.0_darwin_arm64.tar.gz" {
 		t.Fatalf("CompatibleAssets returned %+v, want only Darwin archive", compatible)
 	}
 }
 
 func TestCompatibleAssetsOrdersProductGroupsDeterministically(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
 	assets := []*Asset{
 		{Name: "zeta-linux-amd64.tar.gz"},
@@ -913,29 +814,27 @@ func TestCompatibleAssetsOrdersProductGroupsDeterministically(t *testing.T) {
 	}
 	want := []string{"alpha-linux-amd64.zip", "zeta-linux-amd64.tar.gz"}
 	for _, candidates := range [][]*Asset{assets, {assets[1], assets[0]}, assets} {
-		compatible := NewFilter(&FilterOpts{}).CompatibleAssets(candidates, "")
+		compatible := NewFilter(&FilterOpts{}).CompatibleAssets(candidates)
 		if len(compatible) != len(want) {
 			t.Fatalf("CompatibleAssets(%v) = %v, want %v", candidates, compatible, want)
 		}
 		for i, name := range want {
-			if compatible[i].Name != name {
-				t.Fatalf("CompatibleAssets(%v)[%d] = %q, want %q", candidates, i, compatible[i].Name, name)
+			if compatible[i] != name {
+				t.Fatalf("CompatibleAssets(%v)[%d] = %q, want %q", candidates, i, compatible[i], name)
 			}
 		}
 	}
 }
 
 func TestFilterAssetsFailsNonInteractiveForMultipleProducts(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	_, err := f.FilterAssets("arrow-tools", []*Asset{
 		{Name: "csv2arrow-x86_64-unknown-linux-gnu.tar.xz"},
 		{Name: "csv2parquet-x86_64-unknown-linux-gnu.tar.xz"},
 		{Name: "json2arrow-x86_64-unknown-linux-gnu.tar.xz"},
-	}, "")
+	})
 	if err == nil {
 		t.Fatal("expected multiple products to fail")
 	}
@@ -945,27 +844,25 @@ func TestFilterAssetsFailsNonInteractiveForMultipleProducts(t *testing.T) {
 }
 
 func TestFilterAssetsPromptsForAmbiguousProductsWhenInteractive(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 	isInteractive = func() bool { return true }
-	selectOption = func(_ string, options []fmt.Stringer) (interface{}, error) {
-		if len(options) != 2 || options[0].String() != "csv2arrow-x86_64-unknown-linux-gnu.tar.xz" || options[1].String() != "json2arrow-x86_64-unknown-linux-gnu.tar.xz" {
+	selectOption = func(_ string, options []string) (int, error) {
+		if len(options) != 2 || options[0] != "csv2arrow-x86_64-unknown-linux-gnu.tar.xz" || options[1] != "json2arrow-x86_64-unknown-linux-gnu.tar.xz" {
 			t.Fatalf("prompt options = %v, want compatible products", options)
 		}
-		return options[1], nil
+		return 1, nil
 	}
 
 	result, err := NewFilter(&FilterOpts{}).FilterAssets("arrow-tools", []*Asset{
 		{Name: "json2arrow-x86_64-unknown-linux-gnu.tar.xz"},
 		{Name: "csv2arrow-x86_64-unknown-linux-gnu.tar.xz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("FilterAssets returned error: %v", err)
 	}
@@ -975,13 +872,11 @@ func TestFilterAssetsPromptsForAmbiguousProductsWhenInteractive(t *testing.T) {
 }
 
 func TestFilterAssetsPreservesAmbiguousProductReasonWithoutPrompt(t *testing.T) {
-	originalResolver := resolver
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		isInteractive = originalIsInteractive
 	}()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 	assets := []*Asset{
 		{Name: "csv2arrow-x86_64-unknown-linux-gnu.tar.xz"},
 		{Name: "json2arrow-x86_64-unknown-linux-gnu.tar.xz"},
@@ -989,21 +884,19 @@ func TestFilterAssetsPreservesAmbiguousProductReasonWithoutPrompt(t *testing.T) 
 
 	for _, opts := range []*FilterOpts{{NonInteractive: true}, {}} {
 		isInteractive = func() bool { return false }
-		_, err := NewFilter(opts).FilterAssets("arrow-tools", assets, "")
-		assertReleaseCandidateReason(t, err, ErrAmbiguousReleaseProduct, ReleaseCandidateAmbiguousProduct)
+		_, err := NewFilter(opts).FilterAssets("arrow-tools", assets)
+		assertReleaseCandidateReason(t, err, errAmbiguousReleaseProduct, ReleaseCandidateAmbiguousProduct)
 	}
 }
 
 func TestFilterAssetsExactSelectionPrecedesProductRanking(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
-	f := NewFilter(&FilterOpts{NonInteractive: true})
+	f := NewFilter(&FilterOpts{NonInteractive: true, AutoSelect: "tool"})
 	result, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool"},
 		{Name: "tool-linux-amd64"},
-	}, "tool")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1013,15 +906,13 @@ func TestFilterAssetsExactSelectionPrecedesProductRanking(t *testing.T) {
 }
 
 func TestFilterAssetsPrefersCLIProductAlias(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
 	f := NewFilter(&FilterOpts{PackageName: "weave", NonInteractive: true})
 	result, err := f.FilterAssets("weave", []*Asset{
 		{Name: "weave-cli-linux-amd64.tar.gz"},
 		{Name: "weave-driver-linux-amd64.tar.gz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1053,16 +944,14 @@ func TestProcessURLRejectsWheelMetadata(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "fff"
-	_, err = f.ProcessURL(&FilteredAsset{Name: "fff_search-0.10.1.whl", URL: server.URL}, "", false)
+	_, err = f.ProcessURL(&FilteredAsset{Name: "fff_search-0.10.1.whl", URL: server.URL}, "")
 	if !errors.Is(err, ErrNoCompatibleFiles) {
 		t.Fatalf("expected no compatible executable, got %v", err)
 	}
 }
 
 func TestProcessURLRejectsExplicitLibrarySelection(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("#!/bin/sh\n"))
@@ -1071,16 +960,14 @@ func TestProcessURLRejectsExplicitLibrarySelection(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool-aarch64-apple-darwin.dylib", URL: server.URL}, "", false)
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool-aarch64-apple-darwin.dylib", URL: server.URL}, "")
 	if !errors.Is(err, ErrNoCompatibleFiles) {
 		t.Fatalf("expected library selection to fail, got %v", err)
 	}
 }
 
 func TestProcessURLAcceptsUniversalMachOExecutable(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	payload := buildTestFatMachO(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1090,7 +977,7 @@ func TestProcessURLAcceptsUniversalMachOExecutable(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	result, err := f.ProcessURL(&FilteredAsset{Name: "tool-universal-apple-darwin", URL: server.URL}, "", false)
+	result, err := f.ProcessURL(&FilteredAsset{Name: "tool-universal-apple-darwin", URL: server.URL}, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1149,20 +1036,18 @@ func buildTestThinMachO(t *testing.T, cpu, subtype uint32) []byte {
 }
 
 func TestFilterAssetsPromptsWhenLibCRankingStillTies(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
 
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 	isInteractive = func() bool { return true }
-	selectOption = func(msg string, opts []fmt.Stringer) (interface{}, error) {
+	selectOption = func(msg string, opts []string) (int, error) {
 		t.Fatal("selectOption should not be called - tie-breaking should resolve this")
-		return nil, nil
+		return 0, nil
 	}
 
 	f := NewFilter(&FilterOpts{})
@@ -1170,7 +1055,7 @@ func TestFilterAssetsPromptsWhenLibCRankingStillTies(t *testing.T) {
 		{Name: "cli-linux-amd64-gnu.gz", URL: "https://example.test/cli-linux-amd64-gnu.gz"},
 		{Name: "cli-linux-amd64-gnu.zip", URL: "https://example.test/cli-linux-amd64-gnu.zip"},
 		{Name: "cli-linux-amd64-musl.gz", URL: "https://example.test/cli-linux-amd64-musl.gz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1181,27 +1066,25 @@ func TestFilterAssetsPromptsWhenLibCRankingStillTies(t *testing.T) {
 }
 
 func TestFilterAssetsPrefersExplicitArchOverGenericSuffix(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
 
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 	isInteractive = func() bool { return false }
-	selectOption = func(msg string, opts []fmt.Stringer) (interface{}, error) {
+	selectOption = func(msg string, opts []string) (int, error) {
 		t.Fatal("selectOption should not be called when architecture ranking can resolve")
-		return nil, nil
+		return 0, nil
 	}
 
 	f := NewFilter(&FilterOpts{})
 	result, err := f.FilterAssets("jq", []*Asset{
 		{Name: "jq-linux-amd64", URL: "https://example.test/jq-linux-amd64"},
 		{Name: "jq-linux64", URL: "https://example.test/jq-linux64"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1211,27 +1094,25 @@ func TestFilterAssetsPrefersExplicitArchOverGenericSuffix(t *testing.T) {
 }
 
 func TestFilterAssetsFailsNonInteractiveWhenStillAmbiguous(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
 
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 	isInteractive = func() bool { return false }
-	selectOption = func(msg string, opts []fmt.Stringer) (interface{}, error) {
+	selectOption = func(msg string, opts []string) (int, error) {
 		t.Fatal("selectOption should not be called - tie-breaking should resolve this")
-		return nil, nil
+		return 0, nil
 	}
 
 	f := NewFilter(&FilterOpts{})
 	result, err := f.FilterAssets("cli", []*Asset{
 		{Name: "cli-linux-amd64.tar.gz", URL: "https://example.test/cli-linux-amd64.tar.gz"},
 		{Name: "cli-linux-amd64.zip", URL: "https://example.test/cli-linux-amd64.zip"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1242,20 +1123,18 @@ func TestFilterAssetsFailsNonInteractiveWhenStillAmbiguous(t *testing.T) {
 }
 
 func TestFilterAssetsPrefersPackageNameForMultiToolRepos(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
 
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 	isInteractive = func() bool { return false }
-	selectOption = func(msg string, opts []fmt.Stringer) (interface{}, error) {
+	selectOption = func(msg string, opts []string) (int, error) {
 		t.Fatal("selectOption should not be called when package name can break the tie")
-		return nil, nil
+		return 0, nil
 	}
 
 	f := NewFilter(&FilterOpts{PackageName: "csv2parquet"})
@@ -1264,7 +1143,7 @@ func TestFilterAssetsPrefersPackageNameForMultiToolRepos(t *testing.T) {
 		{Name: "csv2parquet-aarch64-apple-darwin.tar.xz", URL: "https://example.test/domoritz/arrow-tools/releases/download/v0.26.0/csv2parquet-aarch64-apple-darwin.tar.xz"},
 		{Name: "json2arrow-aarch64-apple-darwin.tar.xz", URL: "https://example.test/domoritz/arrow-tools/releases/download/v0.26.0/json2arrow-aarch64-apple-darwin.tar.xz"},
 		{Name: "json2parquet-aarch64-apple-darwin.tar.xz", URL: "https://example.test/domoritz/arrow-tools/releases/download/v0.26.0/json2parquet-aarch64-apple-darwin.tar.xz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1274,27 +1153,25 @@ func TestFilterAssetsPrefersPackageNameForMultiToolRepos(t *testing.T) {
 }
 
 func TestFilterAssetsFallsBackToPackagePathBasename(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
 
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 	isInteractive = func() bool { return false }
-	selectOption = func(msg string, opts []fmt.Stringer) (interface{}, error) {
+	selectOption = func(msg string, opts []string) (int, error) {
 		t.Fatal("selectOption should not be called when package path can break the tie")
-		return nil, nil
+		return 0, nil
 	}
 
 	f := NewFilter(&FilterOpts{PackagePath: "csv2parquet-aarch64-apple-darwin/csv2parquet"})
 	result, err := f.FilterAssets("arrow-tools", []*Asset{
 		{Name: "csv2arrow-aarch64-apple-darwin.tar.xz", URL: "https://example.test/domoritz/arrow-tools/releases/download/v0.26.0/csv2arrow-aarch64-apple-darwin.tar.xz"},
 		{Name: "csv2parquet-aarch64-apple-darwin.tar.xz", URL: "https://example.test/domoritz/arrow-tools/releases/download/v0.26.0/csv2parquet-aarch64-apple-darwin.tar.xz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1304,20 +1181,18 @@ func TestFilterAssetsFallsBackToPackagePathBasename(t *testing.T) {
 }
 
 func TestFilterAssetsIgnoresMetadataPackageName(t *testing.T) {
-	originalResolver := resolver
 	originalSelect := selectOption
 	originalIsInteractive := isInteractive
 	defer func() {
-		resolver = originalResolver
 		selectOption = originalSelect
 		isInteractive = originalIsInteractive
 	}()
 
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 	isInteractive = func() bool { return false }
-	selectOption = func(msg string, opts []fmt.Stringer) (interface{}, error) {
+	selectOption = func(msg string, opts []string) (int, error) {
 		t.Fatal("selectOption should not be called when metadata package name is ignored")
-		return nil, nil
+		return 0, nil
 	}
 
 	f := NewFilter(&FilterOpts{PackageName: "ghtkn_darwin_arm64.tar.gz.sbom.json"})
@@ -1325,7 +1200,7 @@ func TestFilterAssetsIgnoresMetadataPackageName(t *testing.T) {
 		{Name: "ghtkn_darwin_amd64.tar.gz", URL: "https://example.test/suzuki-shunsuke/ghtkn/releases/download/v0.2.4/ghtkn_darwin_amd64.tar.gz"},
 		{Name: "ghtkn_darwin_arm64.tar.gz", URL: "https://example.test/suzuki-shunsuke/ghtkn/releases/download/v0.2.4/ghtkn_darwin_arm64.tar.gz"},
 		{Name: "ghtkn_darwin_arm64.tar.gz.sbom.json", URL: "https://example.test/suzuki-shunsuke/ghtkn/releases/download/v0.2.4/ghtkn_darwin_arm64.tar.gz.sbom.json"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1390,53 +1265,15 @@ func TestLooksLikeMetadataAsset(t *testing.T) {
 	}
 }
 
-func TestLooksLikePackageArtifact(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		out  bool
-	}{
-		{
-			name: "flatpak package",
-			in:   "goreleaser_2.15.2_linux_amd64.flatpak",
-			out:  true,
-		},
-		{
-			name: "arch package",
-			in:   "goreleaser-2.15.2-1-x86_64.pkg.tar.zst",
-			out:  true,
-		},
-		{
-			name: "binary tarball",
-			in:   "goreleaser_Linux_x86_64.tar.gz",
-			out:  false,
-		},
-	}
-
-	for _, c := range cases {
-		result := looksLikePackageArtifact(c.in)
-		if result != c.out {
-			t.Fatalf("%s: expected %v, got %v", c.name, c.out, result)
-		}
-	}
-}
-
 func TestFilterAssetsIgnoresPackageArtifactsByDefault(t *testing.T) {
-	originalResolver := resolver
-	originalLookPath := lookPath
-	defer func() {
-		resolver = originalResolver
-		lookPath = originalLookPath
-	}()
-
-	resolver = testLinuxAMDResolver
-	lookPath = func(string) (string, error) { return "/usr/bin/dpkg", nil }
+	useHost(t, testLinuxAMD)
+	usePackageManagers(t, "deb")
 
 	f := NewFilter(&FilterOpts{})
 	result, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64.deb", URL: "https://example.test/tool-linux-amd64.deb"},
 		{Name: "tool-linux-amd64.tar.gz", URL: "https://example.test/tool-linux-amd64.tar.gz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1446,26 +1283,14 @@ func TestFilterAssetsIgnoresPackageArtifactsByDefault(t *testing.T) {
 }
 
 func TestFilterAssetsSelectsCompatibleSystemPackageWhenEnabled(t *testing.T) {
-	originalResolver := resolver
-	originalLookPath := lookPath
-	defer func() {
-		resolver = originalResolver
-		lookPath = originalLookPath
-	}()
-
-	resolver = testLinuxAMDResolver
-	lookPath = func(name string) (string, error) {
-		if name == "dpkg" {
-			return "/usr/bin/dpkg", nil
-		}
-		return "", exec.ErrNotFound
-	}
+	useHost(t, testLinuxAMD)
+	usePackageManagers(t, "deb")
 
 	f := NewFilter(&FilterOpts{SystemPackage: true, PackageType: "deb", NonInteractive: true})
 	result, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64.deb", URL: "https://example.test/tool-linux-amd64.deb"},
 		{Name: "tool-linux-amd64.tar.gz", URL: "https://example.test/tool-linux-amd64.tar.gz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1475,20 +1300,13 @@ func TestFilterAssetsSelectsCompatibleSystemPackageWhenEnabled(t *testing.T) {
 }
 
 func TestFilterAssetsFailsWhenRequiredSystemPackageUnavailable(t *testing.T) {
-	originalResolver := resolver
-	originalLookPath := lookPath
-	defer func() {
-		resolver = originalResolver
-		lookPath = originalLookPath
-	}()
-
-	resolver = testLinuxAMDResolver
-	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	useHost(t, testLinuxAMD)
+	usePackageManagers(t)
 
 	f := NewFilter(&FilterOpts{SystemPackage: true, PackageType: "deb", NonInteractive: true})
 	_, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64.deb", URL: "https://example.test/tool-linux-amd64.deb"},
-	}, "")
+	})
 	if err == nil {
 		t.Fatal("expected filtering to fail when package manager tool is unavailable")
 	}
@@ -1498,27 +1316,15 @@ func TestFilterAssetsFailsWhenRequiredSystemPackageUnavailable(t *testing.T) {
 }
 
 func TestFilterAssetsSelectsCompatibleDMGOnMacOS(t *testing.T) {
-	originalResolver := resolver
-	originalLookPath := lookPath
-	defer func() {
-		resolver = originalResolver
-		lookPath = originalLookPath
-	}()
-
-	resolver = testDarwinARMResolver
-	lookPath = func(name string) (string, error) {
-		if name == "hdiutil" {
-			return "/usr/bin/hdiutil", nil
-		}
-		return "", exec.ErrNotFound
-	}
+	useHost(t, testDarwinARM)
+	usePackageManagers(t, "dmg")
 
 	f := NewFilter(&FilterOpts{SystemPackage: true, PackageType: "dmg", NonInteractive: true})
 	result, err := f.FilterAssets("paseo", []*Asset{
 		{Name: "Paseo-0.1.64-arm64.dmg", URL: "https://example.test/Paseo-0.1.64-arm64.dmg"},
 		{Name: "Paseo-Setup-0.1.64-arm64.exe", URL: "https://example.test/Paseo-Setup-0.1.64-arm64.exe"},
 		{Name: "paseo-darwin-arm64.tar.gz", URL: "https://example.test/paseo-darwin-arm64.tar.gz"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1528,18 +1334,13 @@ func TestFilterAssetsSelectsCompatibleDMGOnMacOS(t *testing.T) {
 }
 
 func TestFilterAssetsRejectsWrongPlatformExeInBinaryMode(t *testing.T) {
-	originalResolver := resolver
-	defer func() {
-		resolver = originalResolver
-	}()
-
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	_, err := f.FilterAssets("paseo", []*Asset{
 		{Name: "Paseo-Setup-0.1.104-arm64.exe", URL: "https://example.test/Paseo-Setup-0.1.104-arm64.exe"},
 		{Name: "Paseo-0.1.104-arm64.dmg", URL: "https://example.test/Paseo-0.1.104-arm64.dmg"},
-	}, "")
+	})
 	if err == nil {
 		t.Fatal("expected no compatible files; wrong-platform .exe should not be selected in binary mode")
 	}
@@ -1549,12 +1350,7 @@ func TestFilterAssetsRejectsWrongPlatformExeInBinaryMode(t *testing.T) {
 }
 
 func TestFilterAssetsRejectsMetadataOnlyCandidatesInBinaryMode(t *testing.T) {
-	originalResolver := resolver
-	defer func() {
-		resolver = originalResolver
-	}()
-
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	_, err := f.FilterAssets("tool", []*Asset{
@@ -1562,7 +1358,7 @@ func TestFilterAssetsRejectsMetadataOnlyCandidatesInBinaryMode(t *testing.T) {
 		{Name: "tool-linux-amd64.tar.gz.sig", URL: "https://example.test/tool-linux-amd64.tar.gz.sig"},
 		{Name: "tool-linux-amd64.tar.gz.minisig", URL: "https://example.test/tool-linux-amd64.tar.gz.minisig"},
 		{Name: "tool-linux-amd64.tar.gz.sbom.json", URL: "https://example.test/tool-linux-amd64.tar.gz.sbom.json"},
-	}, "")
+	})
 	if err == nil {
 		t.Fatal("expected no compatible files for metadata-only candidates")
 	}
@@ -1572,12 +1368,7 @@ func TestFilterAssetsRejectsMetadataOnlyCandidatesInBinaryMode(t *testing.T) {
 }
 
 func TestFilterAssetsRejectsPackageOnlyCandidatesInBinaryMode(t *testing.T) {
-	originalResolver := resolver
-	defer func() {
-		resolver = originalResolver
-	}()
-
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	_, err := f.FilterAssets("tool", []*Asset{
@@ -1585,7 +1376,7 @@ func TestFilterAssetsRejectsPackageOnlyCandidatesInBinaryMode(t *testing.T) {
 		{Name: "tool-linux-amd64.msi", URL: "https://example.test/tool-linux-amd64.msi"},
 		{Name: "tool-linux-amd64.deb", URL: "https://example.test/tool-linux-amd64.deb"},
 		{Name: "tool-linux-amd64.rpm", URL: "https://example.test/tool-linux-amd64.rpm"},
-	}, "")
+	})
 	if err == nil {
 		t.Fatal("expected no compatible files for package-only candidates")
 	}
@@ -1595,12 +1386,7 @@ func TestFilterAssetsRejectsPackageOnlyCandidatesInBinaryMode(t *testing.T) {
 }
 
 func TestFilterAssetsUsesNormalizedAssetNameOnlyForCompatibility(t *testing.T) {
-	originalResolver := resolver
-	defer func() {
-		resolver = originalResolver
-	}()
-
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 
 	t.Run("url and display metadata do not override asset name", func(t *testing.T) {
 		f := NewFilter(&FilterOpts{NonInteractive: true})
@@ -1611,7 +1397,7 @@ func TestFilterAssetsUsesNormalizedAssetNameOnlyForCompatibility(t *testing.T) {
 				URL:         "https://example.test/download/tool.exe?sig=1#tool.exe",
 			},
 			{Name: "Paseo-0.1.104-arm64.dmg", URL: "https://example.test/Paseo-0.1.104-arm64.dmg"},
-		}, "")
+		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -1654,7 +1440,7 @@ func TestFilterAssetsUsesNormalizedAssetNameOnlyForCompatibility(t *testing.T) {
 			_, err := f.FilterAssets("paseo", []*Asset{
 				tc.asset,
 				{Name: "Paseo-0.1.104-arm64.dmg", URL: "https://example.test/Paseo-0.1.104-arm64.dmg"},
-			}, "")
+			})
 			if err == nil {
 				t.Fatal("expected no compatible files")
 			}
@@ -1766,58 +1552,6 @@ func TestLooksLikeArchiveJunk(t *testing.T) {
 	}
 }
 
-func TestFilterArchiveAssets(t *testing.T) {
-	as := []*Asset{
-		{Name: "mytool-1.0.0-darwin-arm64/LICENSE"},
-		{Name: "mytool-1.0.0-darwin-arm64/README.md"},
-		{Name: "mytool-1.0.0-darwin-arm64/mytool"},
-	}
-
-	filtered := filterArchiveAssets(as)
-	if len(filtered) != 1 {
-		t.Fatalf("expected 1 archive candidate, got %d (%v)", len(filtered), filtered)
-	}
-	if filtered[0].Name != "mytool-1.0.0-darwin-arm64/mytool" {
-		t.Fatalf("unexpected selected archive candidate %s", filtered[0].Name)
-	}
-}
-
-func TestFilterArchiveAssetsComplexLayout(t *testing.T) {
-	as := []*Asset{
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/CHANGELOG.md"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/LICENSE-APACHE"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/LICENSE-MIT"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/README.md"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/autocomplete/_mytool"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/autocomplete/_mytool.ps1"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/autocomplete/mytool.bash"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/autocomplete/mytool.fish"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/manpages/mytool.1.gz"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/mytool"},
-		{Name: "mytool-v1.0.0-aarch64-apple-darwin/mytool.1"},
-	}
-
-	filtered := filterArchiveAssets(as)
-	if len(filtered) != 1 {
-		t.Fatalf("expected 1 archive candidate, got %d (%v)", len(filtered), filtered)
-	}
-	if filtered[0].Name != "mytool-v1.0.0-aarch64-apple-darwin/mytool" {
-		t.Fatalf("unexpected selected archive candidate %s", filtered[0].Name)
-	}
-}
-
-func TestFilterArchiveAssetsAllFiltered(t *testing.T) {
-	as := []*Asset{
-		{Name: "pkg/README.md"},
-		{Name: "pkg/LICENSE"},
-	}
-
-	filtered := filterArchiveAssets(as)
-	if len(filtered) != 0 {
-		t.Fatalf("expected no archive candidates, got %d", len(filtered))
-	}
-}
-
 func TestLooksLikeManPageExt(t *testing.T) {
 	cases := []struct {
 		in  string
@@ -1838,7 +1572,13 @@ func TestLooksLikeManPageExt(t *testing.T) {
 	}
 }
 
-func TestIsSupportedExt(t *testing.T) {
+// installableInBinaryMode runs the checks a release asset passes before
+// binary-mode selection describes it.
+func installableInBinaryMode(name string) bool {
+	return len(filterInstallableAssets(&FilterOpts{}, []*Asset{{Name: name}})) == 1 && isSupportedExt(name)
+}
+
+func TestBinaryModeAssetExtensions(t *testing.T) {
 	cases := []struct {
 		in  string
 		out bool
@@ -1902,133 +1642,10 @@ func TestIsSupportedExt(t *testing.T) {
 	}
 
 	for _, c := range cases {
-		result := isSupportedExt(c.in)
+		result := installableInBinaryMode(c.in)
 		if result != c.out {
 			t.Fatalf("Expected result for extension %v to be %v, but got result %v", c.in, c.out, result)
 		}
 	}
 
-}
-
-func TestProcessTarMatchesByBasename(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testDarwinARMResolver
-
-	// Build a tar with a new version in directory name
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	files := map[string]string{
-		"tool-v2.0.0-aarch64-apple-darwin/LICENSE": "license text",
-		"tool-v2.0.0-aarch64-apple-darwin/tool":    "#!/bin/sh\nexit 0\n",
-	}
-	for name, content := range files {
-		hdr := &tar.Header{Name: name, Mode: 0755, Size: int64(len(content))}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tw.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	tw.Close()
-
-	// PackagePath has old version in directory name but same basename
-	f := NewFilter(&FilterOpts{PackagePath: "tool-v1.0.0-aarch64-apple-darwin/tool"})
-	result, err := f.processTar("tool", &buf, "")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if result.Name != "tool" {
-		t.Fatalf("expected file name 'tool', got %q", result.Name)
-	}
-}
-
-func TestProcessTarIgnoresCompressedManpages(t *testing.T) {
-	fixture := testRunnableFixture("infisical")
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	files := map[string]string{
-		"LICENSE":                    "license text",
-		"README.md":                  "readme text",
-		"completions/infisical.bash": "completion",
-		"completions/infisical.fish": "completion",
-		"completions/infisical.zsh":  "completion",
-		"manpages/infisical.1.gz":    "manpage",
-		fixture.name:                 fixture.contents,
-	}
-	for name, content := range files {
-		hdr := &tar.Header{Name: name, Mode: 0755, Size: int64(len(content))}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tw.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	f := NewFilter(&FilterOpts{})
-	result, err := f.processTar("cli", &buf, "")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if result.Name != fixture.name {
-		t.Fatalf("expected file name %q, got %q", fixture.name, result.Name)
-	}
-	if result.PackagePath != fixture.name {
-		t.Fatalf("expected package path %q, got %q", fixture.name, result.PackagePath)
-	}
-}
-
-func TestProcessTarPrefersExecutableWhenRepoNameDiffers(t *testing.T) {
-	fixture := testRunnableFixture("infisical")
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	files := map[string]string{
-		fixture.name: fixture.contents,
-		"install.sh": "#!/bin/sh\nexit 0\n",
-	}
-	for name, content := range files {
-		hdr := &tar.Header{Name: name, Mode: 0755, Size: int64(len(content))}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tw.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	f := NewFilter(&FilterOpts{})
-	result, err := f.processTar("cli", &buf, "")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if result.Name != fixture.name {
-		t.Fatalf("expected file name %q, got %q", fixture.name, result.Name)
-	}
-	if result.PackagePath != fixture.name {
-		t.Fatalf("expected package path %q, got %q", fixture.name, result.PackagePath)
-	}
-}
-
-func TestPreferArchiveExecutableCandidates(t *testing.T) {
-	candidates := preferArchiveExecutableCandidates([]*Asset{
-		{Name: "bin/tool"},
-		{Name: "tool.exe"},
-		{Name: "tool"},
-		{Name: "scripts/install.sh"},
-	})
-
-	if len(candidates) != 2 {
-		t.Fatalf("expected 2 preferred archive candidates, got %d", len(candidates))
-	}
-	if candidates[0].Name != "tool.exe" || candidates[1].Name != "tool" {
-		t.Fatalf("unexpected preferred archive candidates: %+v", candidates)
-	}
 }

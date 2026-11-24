@@ -2,221 +2,142 @@ package assets
 
 import (
 	"path"
+	"slices"
 	"strings"
 
-	bstrings "github.com/aaronflorey/bin/pkg/strings"
 	"github.com/aaronflorey/bin/pkg/systempackage"
-	"github.com/caarlos0/log"
 )
 
-func filterInstallableAssets(opts *FilterOpts, as []*Asset) []*Asset {
-	if opts != nil && opts.SystemPackage {
-		packagesOnly := make([]*Asset, 0, len(as))
-		for _, a := range as {
-			if IsKnownNonRunnableName(a.Name) {
-				continue
-			}
-			ptype, ok := systempackage.DetectType(a.Name)
-			if !ok {
-				continue
-			}
-			if opts.PackageType != "" && systempackage.NormalizeType(opts.PackageType) != ptype {
-				continue
-			}
-			if !isCompatibleSystemPackageAsset(a.Name, ptype) {
-				continue
-			}
-			packagesOnly = append(packagesOnly, a)
-		}
-		return packagesOnly
-	}
+// packageManagerAvailable is replaced by tests that need fixed package
+// managers.
+var packageManagerAvailable = systempackage.ManagerAvailable
 
-	// These classifications are safety boundaries, rather than heuristics. In
-	// particular, do not use filterAssetsBy here: its fallback would restore a
-	// delta-only release as an install candidate.
-	filtered := make([]*Asset, 0, len(as))
+// filterInstallableAssets keeps the assets that can be installed in the
+// requested mode. Operating-system and architecture compatibility is decided
+// later by release resolution.
+func filterInstallableAssets(opts *FilterOpts, as []*Asset) []*Asset {
+	installable := make([]*Asset, 0, len(as))
 	for _, asset := range as {
-		if asset == nil || IsKnownNonRunnableName(asset.Name) || looksLikePackageArtifact(asset.Name) {
+		if isNonExecutableName(asset.Name) {
 			continue
 		}
-		filtered = append(filtered, asset)
+		if opts.SystemPackage {
+			packageType, ok := systempackage.DetectType(asset.Name)
+			if !ok || (opts.PackageType != "" && systempackage.NormalizeType(opts.PackageType) != packageType) || !packageManagerAvailable(packageType) {
+				continue
+			}
+		} else if looksLikePackageArtifact(asset.Name) {
+			continue
+		}
+		installable = append(installable, asset)
 	}
-	return filtered
+	return installable
 }
 
-type osRank int
+// byproductKind says what a release byproduct accompanies an artifact as.
+type byproductKind uint8
 
 const (
-	osRankPreferred osRank = iota
-	osRankGeneric
-	osRankOpposite
+	// signatureByproduct covers signatures, attestations, SBOMs and other
+	// release documents.
+	signatureByproduct byproductKind = iota + 1
+	// checksumByproduct is a checksum sidecar or manifest, of any hash
+	// algorithm.
+	checksumByproduct
+	// metadataByproduct is a file that is not an artifact but whose content
+	// cannot be told from its name, such as a ".sha" sidecar.
+	metadataByproduct
 )
 
-var knownOSTokens = []string{
-	"darwin", "macos", "macosx", "osx", "apple",
-	"linux", "linux32", "linux64", "manylinux", "android",
-	"windows", "win", "win32", "win64",
-	"freebsd", "openbsd", "netbsd", "dragonfly",
+// byproduct matches the name of a file that accompanies a release artifact
+// without being one. A suffix entry matches the end of a name, any other the
+// text anywhere in it.
+type byproduct struct {
+	kind   byproductKind
+	text   string
+	suffix bool
 }
 
-func filterTargetCompatibleAssets(as []*Asset, preferSpecific bool) []*Asset {
-	preferredOS := preferredOSTokens()
-	preferredArch := make(map[string]struct{})
-	for _, token := range preferredArchTokens() {
-		preferredArch[token] = struct{}{}
-	}
+// releaseByproducts is the one list of release files that are not artifacts.
+// Entries that another entry already matches are omitted: the ".json" suffix
+// covers every ".<kind>.json" attestation file, and the "sha256sum" fragment
+// covers the ".sha256sum" suffix. A bare "sha256" is not a fragment: it also
+// appears in executable names such as "sha256tree" and "tool-sha256-linux".
+var releaseByproducts = []byproduct{
+	{signatureByproduct, ".sig", true}, {signatureByproduct, ".minisig", true},
+	{signatureByproduct, ".pem", true}, {signatureByproduct, ".crt", true}, {signatureByproduct, ".cer", true},
+	{signatureByproduct, ".asc", true}, {signatureByproduct, ".proof", true}, {signatureByproduct, ".gpgsig", true},
+	{signatureByproduct, ".b3", true}, {signatureByproduct, ".blockmap", true}, {signatureByproduct, ".bundle", true},
+	// A release JSON document is metadata, even when it does not carry one of
+	// the more specific provenance names below.
+	{signatureByproduct, ".json", true},
+	{signatureByproduct, "intoto", false}, {signatureByproduct, "sigstore", false},
+	{signatureByproduct, "sbom", false}, {signatureByproduct, "spdx", false}, {signatureByproduct, "cyclonedx", false},
+	{signatureByproduct, "provenance", false}, {signatureByproduct, "attest", false},
 
-	type rankedAsset struct {
-		asset       *Asset
-		specificity int
-	}
-	ranked := make([]rankedAsset, 0, len(as))
-	maxSpecificity := 0
-	for _, a := range as {
-		osMatch := classifyOS(a.Name, preferredOS)
-		archMatch := classifyArch(a.Name, preferredArch)
-		if osMatch == osRankOpposite || archMatch == archRankOpposite {
-			log.Debugf("Skipping wrong-platform asset %s", a.Name)
-			continue
-		}
+	{checksumByproduct, ".sha256", true}, {checksumByproduct, ".sha256.txt", true}, {checksumByproduct, ".sum", true},
+	{checksumByproduct, ".sha512", true}, {checksumByproduct, ".sha1", true}, {checksumByproduct, ".md5", true},
+	{checksumByproduct, ".sha512sum", true}, {checksumByproduct, ".sha1sum", true}, {checksumByproduct, ".md5sum", true},
+	{checksumByproduct, "checksum", false}, {checksumByproduct, "sha256sum", false}, {checksumByproduct, "sha512sum", false},
 
-		specificity := 0
-		if osMatch == osRankPreferred {
-			specificity++
-		}
-		if archMatch == archRankPreferred {
-			specificity++
-		}
-		if specificity > maxSpecificity {
-			maxSpecificity = specificity
-		}
-		ranked = append(ranked, rankedAsset{asset: a, specificity: specificity})
-	}
-
-	filtered := make([]*Asset, 0, len(ranked))
-	for _, candidate := range ranked {
-		if !preferSpecific || candidate.specificity == maxSpecificity {
-			filtered = append(filtered, candidate.asset)
-		}
-	}
-	return filtered
+	{metadataByproduct, ".sha", true},
 }
 
-func preferredOSTokens() map[string]struct{} {
-	preferred := make(map[string]struct{})
-	for _, token := range resolver.GetOS() {
-		preferred[strings.ToLower(token)] = struct{}{}
+func (b byproduct) matches(lower string) bool {
+	if b.suffix {
+		return strings.HasSuffix(lower, b.text)
 	}
-	if _, ok := preferred["darwin"]; ok {
-		preferred["apple"] = struct{}{}
-		preferred["macosx"] = struct{}{}
-	}
-	if _, ok := preferred["linux"]; ok {
-		preferred["manylinux"] = struct{}{}
-		preferred["linux32"] = struct{}{}
-		preferred["linux64"] = struct{}{}
-	}
-	if _, ok := preferred["windows"]; ok {
-		preferred["win32"] = struct{}{}
-		preferred["win64"] = struct{}{}
-	}
-	return preferred
+	return strings.Contains(lower, b.text)
 }
 
-func classifyOS(candidate string, preferred map[string]struct{}) osRank {
-	lower := strings.ToLower(candidate)
-	hasKnown := false
-	for _, token := range knownOSTokens {
-		if !containsDelimitedToken(lower, token) {
-			continue
-		}
-		hasKnown = true
-		if _, ok := preferred[token]; ok {
-			return osRankPreferred
-		}
-	}
-	if hasKnown {
-		return osRankOpposite
-	}
-	return osRankGeneric
-}
-
-func isCompatibleSystemPackageAsset(name, packageType string) bool {
-	if !isPackageManagerAvailable(packageType) {
-		return false
-	}
-	if !isSystemPackageOSCompatible(packageType) {
-		return false
-	}
-	return isSystemPackageArchCompatible(name)
-}
-
-func isPackageManagerAvailable(packageType string) bool {
-	var tool string
-	switch packageType {
-	case "deb":
-		tool = "dpkg"
-	case "rpm":
-		tool = "rpm"
-	case "apk":
-		tool = "apk"
-	case "flatpak":
-		tool = "flatpak"
-	case "dmg":
-		tool = "hdiutil"
-	default:
-		return false
-	}
-
-	_, err := lookPath(tool)
-	return err == nil
-}
-
-func isSystemPackageOSCompatible(packageType string) bool {
-	osValues := resolver.GetOS()
-	for _, osValue := range osValues {
-		if packageType == "dmg" && (strings.EqualFold(osValue, "darwin") || strings.EqualFold(osValue, "macos") || strings.EqualFold(osValue, "osx")) {
-			return true
-		}
-		if packageType != "dmg" && strings.EqualFold(osValue, "linux") {
-			return true
-		}
-	}
-	return false
-}
-
-func isSystemPackageArchCompatible(name string) bool {
+func matchesByproduct(name string, kinds ...byproductKind) bool {
 	lower := strings.ToLower(name)
-	archTokens := resolver.GetArch()
-	for _, token := range archTokens {
-		if strings.Contains(lower, strings.ToLower(token)) {
-			return true
-		}
-	}
-
-	knownArchTokens := []string{
-		"amd64", "x86_64", "x64", "arm64", "aarch64", "armv7", "armv6", "386", "i386", "i686",
-	}
-	for _, token := range knownArchTokens {
-		if strings.Contains(lower, token) {
-			return false
-		}
-	}
-
-	return true
+	return slices.ContainsFunc(releaseByproducts, func(b byproduct) bool {
+		return slices.Contains(kinds, b.kind) && b.matches(lower)
+	})
 }
 
-func filterArchiveAssets(as []*Asset) []*Asset {
-	filtered := make([]*Asset, 0, len(as))
-	for _, a := range as {
-		if IsKnownNonRunnableName(a.Name) || looksLikeArchiveJunk(a.Name) {
-			log.Debugf("Skipping non-binary archive asset %s", a.Name)
-			continue
-		}
-		filtered = append(filtered, a)
+// IsSignatureFile reports whether name is a signature, attestation or other
+// release document that sits beside an artifact.
+func IsSignatureFile(name string) bool { return matchesByproduct(name, signatureByproduct) }
+
+// IsChecksumFile reports whether name is a checksum sidecar or manifest of any
+// hash algorithm ("tool.sha256", "checksums.txt", "tool.md5sum").
+func IsChecksumFile(name string) bool { return matchesByproduct(name, checksumByproduct) }
+
+var (
+	// nonBinaryPackageSuffixes are package formats outside systempackage that
+	// bin never installs as a binary.
+	nonBinaryPackageSuffixes = []string{".whl"}
+
+	archiveJunkSuffixes = []string{
+		".md", ".markdown", ".rst", ".adoc", ".txt", ".rtf",
+		".html", ".htm", ".pdf",
+		".png", ".jpg", ".jpeg", ".gif", ".svg",
+		".yml", ".yaml", ".json", ".toml", ".ini", ".tpl",
+		".example", ".sample",
 	}
-	log.Debugf("filterArchiveAssets: %d entries before, %d after removing metadata/junk", len(as), len(filtered))
-	return filtered
+
+	archiveJunkBaseNames = []string{
+		"license", "unlicense", "copying", "notice",
+		"readme", "changelog", "changes", "news",
+		"authors", "contributors", "contributing",
+		"installation",
+	}
+
+	archiveJunkDirs = []string{"/contrib/", "/man/", "/manpages/"}
+
+	compressedArchiveSuffixes = []string{".gz", ".xz", ".bz2", ".zst"}
+
+	deltaSuffixes = []string{".bsdiff", ".bspatch", ".patch", ".diff", ".delta", ".zsync"}
+)
+
+func hasAnySuffix(s string, suffixes []string) bool {
+	return slices.ContainsFunc(suffixes, func(suffix string) bool { return strings.HasSuffix(s, suffix) })
+}
+
+func containsAny(s string, substrings []string) bool {
+	return slices.ContainsFunc(substrings, func(substring string) bool { return strings.Contains(s, substring) })
 }
 
 // IsKnownNonRunnableName reports whether name identifies a release byproduct
@@ -233,14 +154,9 @@ func IsKnownNonRunnableName(name string) bool {
 			return true
 		}
 	}
-	for _, suffix := range []string{".bsdiff", ".bspatch", ".patch", ".diff", ".delta", ".zsync"} {
-		if strings.HasSuffix(lower, suffix) {
+	for _, suffix := range deltaSuffixes {
+		if strings.HasSuffix(lower, suffix) || slices.ContainsFunc(compressedArchiveSuffixes, func(compression string) bool { return strings.HasSuffix(lower, suffix+compression) }) {
 			return true
-		}
-		for _, compression := range compressedArchiveSuffixes {
-			if strings.HasSuffix(lower, suffix+compression) {
-				return true
-			}
 		}
 	}
 	return false
@@ -248,18 +164,19 @@ func IsKnownNonRunnableName(name string) bool {
 
 func looksLikeMetadataAsset(name string) bool {
 	lower := strings.ToLower(name)
-
-	if bstrings.HasAnySuffix(lower, metadataSuffixes) {
-		return true
-	}
-
-	return bstrings.ContainsAny(lower, metadataTokens)
+	return slices.ContainsFunc(releaseByproducts, func(b byproduct) bool { return b.matches(lower) })
 }
 
+// looksLikePackageArtifact reports whether name is a package file bin does not
+// install as a binary.
 func looksLikePackageArtifact(name string) bool {
-	lower := strings.ToLower(name)
+	return systempackage.FileOS(name) != "" || hasAnySuffix(strings.ToLower(name), nonBinaryPackageSuffixes)
+}
 
-	return bstrings.HasAnySuffix(lower, packageArtifactSuffixes)
+// isNonExecutableName reports names that never carry a runnable payload:
+// release byproducts, delta files and shared libraries.
+func isNonExecutableName(name string) bool {
+	return IsKnownNonRunnableName(name) || looksLikeLibrary(name)
 }
 
 func looksLikeArchiveJunk(name string) bool {
@@ -270,17 +187,13 @@ func looksLikeArchiveJunk(name string) bool {
 		return true
 	}
 
-	if bstrings.ContainsAny(normalizedWithRoot, archiveJunkDirs) {
-		return true
-	}
-
-	if bstrings.HasAnySuffix(base, archiveJunkSuffixes) {
+	if containsAny(normalizedWithRoot, archiveJunkDirs) || isCompletionArtifact(name) || hasAnySuffix(base, archiveJunkSuffixes) {
 		return true
 	}
 
 	ext := path.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
-	if isCompressedArchiveSuffix(ext) {
+	if slices.Contains(compressedArchiveSuffixes, ext) {
 		innerExt := path.Ext(stem)
 		if looksLikeManPageExt(innerExt) {
 			return true
@@ -295,16 +208,6 @@ func looksLikeArchiveJunk(name string) bool {
 
 	for _, junk := range archiveJunkBaseNames {
 		if stem == junk || strings.HasPrefix(stem, junk+"-") || strings.HasPrefix(stem, junk+"_") {
-			return true
-		}
-	}
-
-	return false
-}
-
-func isCompressedArchiveSuffix(ext string) bool {
-	for _, suffix := range compressedArchiveSuffixes {
-		if ext == suffix {
 			return true
 		}
 	}

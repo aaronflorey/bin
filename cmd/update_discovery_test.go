@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -53,7 +54,8 @@ func TestCollectAvailableUpdatesContinueOnError(t *testing.T) {
 		"/tmp/tool-c": {Path: "/tmp/tool-c", URL: "pinned", Version: "1.0.0", Provider: "github", Pinned: true},
 	}
 
-	newProvider := func(u, _ string) (providers.Provider, error) {
+	holdNewProvider(t)
+	newProvider = func(u, _ string) (providers.Provider, error) {
 		switch u {
 		case "success":
 			return &staticProvider{release: &providers.ReleaseInfo{Version: "1.1.0", URL: "https://example.test/tool-a"}}, nil
@@ -64,7 +66,7 @@ func TestCollectAvailableUpdatesContinueOnError(t *testing.T) {
 		}
 	}
 
-	updates, failures, err := collectAvailableUpdates(bins, newProvider, true, 2)
+	updates, failures, err := collectAvailableUpdates(bins, true, 2)
 	if err != nil {
 		t.Fatalf("collectAvailableUpdates returned unexpected error: %v", err)
 	}
@@ -84,12 +86,38 @@ func TestCollectAvailableUpdatesReturnsErrorWithoutContinue(t *testing.T) {
 		"/tmp/tool-a": {Path: "/tmp/tool-a", URL: "fail", Version: "1.0.0", Provider: "github"},
 	}
 
-	newProvider := func(_, _ string) (providers.Provider, error) {
+	holdNewProvider(t)
+	newProvider = func(_, _ string) (providers.Provider, error) {
 		return &staticProvider{err: fmt.Errorf("boom")}, nil
 	}
 
-	_, _, err := collectAvailableUpdates(bins, newProvider, false, 0)
+	_, _, err := collectAvailableUpdates(bins, false, 0)
 	if err == nil {
 		t.Fatal("expected collectAvailableUpdates to fail")
+	}
+}
+
+func TestCollectAvailableUpdatesReturnsUpdatesInPathOrder(t *testing.T) {
+	bins := map[string]*config.Binary{}
+	for _, name := range []string{"e", "b", "d", "a", "c"} {
+		path := "/tmp/tool-" + name
+		bins[path] = &config.Binary{Path: path, URL: name, Version: "1.0.0", Provider: "github"}
+	}
+	holdNewProvider(t)
+	newProvider = func(u, _ string) (providers.Provider, error) {
+		return &staticProvider{release: &providers.ReleaseInfo{Version: "1.1.0", URL: "https://example.test/" + u}}, nil
+	}
+
+	updates, failures, err := collectAvailableUpdates(bins, true, 3)
+	if err != nil || len(failures) != 0 {
+		t.Fatalf("collectAvailableUpdates() = %v, %v", failures, err)
+	}
+	var got []string
+	for _, update := range updates {
+		got = append(got, update.binary.Path)
+	}
+	want := []string{"/tmp/tool-a", "/tmp/tool-b", "/tmp/tool-c", "/tmp/tool-d", "/tmp/tool-e"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("update order = %v, want %v", got, want)
 	}
 }

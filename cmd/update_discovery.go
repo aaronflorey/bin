@@ -1,134 +1,85 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
-	"sort"
-	"sync"
+	"maps"
+	"slices"
 
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
 	"github.com/caarlos0/log"
+	"golang.org/x/sync/errgroup"
 )
 
-type providerFactory func(u, provider string) (providers.Provider, error)
-
 type availableUpdate struct {
-	binary *config.Binary
-	info   *updateInfo
+	binary  *config.Binary
+	release *providers.ReleaseInfo
 }
 
 const defaultUpdateParallelism = 10
 
-func collectAvailableUpdates(bins map[string]*config.Binary, newProvider providerFactory, continueOnError bool, parallelism int) ([]availableUpdate, map[*config.Binary]error, error) {
+// updateCheck is the outcome of checking one binary. failure is only set when
+// the caller asked to continue past errors.
+type updateCheck struct {
+	update  *availableUpdate
+	failure error
+}
+
+// collectAvailableUpdates checks every unpinned binary for a newer release,
+// in path order. With continueOnError, a failed check is returned per binary;
+// otherwise the first failure aborts discovery.
+func collectAvailableUpdates(bins map[string]*config.Binary, continueOnError bool, parallelism int) ([]availableUpdate, map[*config.Binary]error, error) {
 	if parallelism <= 0 {
 		parallelism = defaultUpdateParallelism
 	}
 
-	paths := make([]string, 0, len(bins))
-	for p := range bins {
-		paths = append(paths, p)
+	paths := slices.Sorted(maps.Keys(bins))
+	checks := make([]updateCheck, len(paths))
+
+	group, ctx := errgroup.WithContext(context.Background())
+	group.SetLimit(parallelism)
+	for i, path := range paths {
+		b := bins[path]
+		if b.Pinned || ctx.Err() != nil {
+			continue
+		}
+		group.Go(func() error {
+			update, err := checkForUpdate(b)
+			if err != nil && !continueOnError {
+				return err
+			}
+			checks[i] = updateCheck{update: update, failure: err}
+			return nil
+		})
 	}
-	sort.Strings(paths)
+	if err := group.Wait(); err != nil {
+		return nil, nil, err
+	}
 
 	updates := make([]availableUpdate, 0, len(paths))
-	updateFailures := map[*config.Binary]error{}
-
-	type updateResult struct {
-		path    string
-		update  *availableUpdate
-		binary  *config.Binary
-		failure error
-		err     error
-	}
-
-	jobs := make(chan string)
-	results := make(chan updateResult, len(paths))
-
-	workerCount := parallelism
-	if workerCount > len(paths) {
-		workerCount = len(paths)
-	}
-	if workerCount < 1 {
-		workerCount = 1
-	}
-
-	var wg sync.WaitGroup
-	for range workerCount {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for p := range jobs {
-				b := bins[p]
-				if b.Pinned {
-					results <- updateResult{path: p}
-					continue
-				}
-
-				provider, err := newProvider(b.URL, b.Provider)
-				if err != nil {
-					failure := fmt.Errorf("Error while creating provider for %v: %v", b.Path, err)
-					if continueOnError {
-						results <- updateResult{path: p, binary: b, failure: failure}
-						continue
-					}
-					results <- updateResult{path: p, err: failure}
-					continue
-				}
-				log.Debugf("Using provider '%s' for '%s'", provider.GetID(), b.URL)
-
-				ui, err := getLatestVersion(b, provider)
-				if err != nil {
-					failure := fmt.Errorf("Error while getting latest version of %v: %v", b.Path, err)
-					if continueOnError {
-						results <- updateResult{path: p, binary: b, failure: failure}
-						continue
-					}
-					results <- updateResult{path: p, err: failure}
-					continue
-				}
-
-				if ui != nil {
-					update := availableUpdate{binary: b, info: ui}
-					results <- updateResult{path: p, update: &update}
-					continue
-				}
-
-				results <- updateResult{path: p}
-			}
-		}()
-	}
-
-	go func() {
-		for _, p := range paths {
-			jobs <- p
-		}
-		close(jobs)
-		wg.Wait()
-		close(results)
-	}()
-
-	var firstErr error
-	for result := range results {
-		if result.update != nil {
-			updates = append(updates, *result.update)
-			continue
-		}
-		if result.failure != nil {
-			updateFailures[result.binary] = result.failure
-			continue
-		}
-		if result.err != nil && firstErr == nil {
-			firstErr = result.err
+	failures := map[*config.Binary]error{}
+	for i, check := range checks {
+		switch {
+		case check.failure != nil:
+			failures[bins[paths[i]]] = check.failure
+		case check.update != nil:
+			updates = append(updates, *check.update)
 		}
 	}
+	return updates, failures, nil
+}
 
-	if firstErr != nil {
-		return nil, nil, firstErr
+func checkForUpdate(b *config.Binary) (*availableUpdate, error) {
+	provider, err := newProvider(b.URL, b.Provider)
+	if err != nil {
+		return nil, fmt.Errorf("Error while creating provider for %v: %w", b.Path, err)
 	}
+	log.Debugf("Using provider '%s' for '%s'", provider.GetID(), b.URL)
 
-	sort.Slice(updates, func(i, j int) bool {
-		return updates[i].binary.Path < updates[j].binary.Path
-	})
-
-	return updates, updateFailures, nil
+	release, err := getLatestVersion(b, provider)
+	if err != nil || release == nil {
+		return nil, err
+	}
+	return &availableUpdate{binary: b, release: release}, nil
 }

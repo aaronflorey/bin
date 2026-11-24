@@ -10,7 +10,8 @@ import (
 )
 
 func TestDiscoverInstallableReleasePrefixes(t *testing.T) {
-	newProvider := func(_, _ string) (providers.Provider, error) {
+	holdNewProvider(t)
+	newProvider = func(_, _ string) (providers.Provider, error) {
 		return &staticProvider{
 			history: []*providers.ReleaseInfo{
 				{Version: "v2.0.0", Assets: []string{"tool.tar.gz"}},
@@ -22,7 +23,7 @@ func TestDiscoverInstallableReleasePrefixes(t *testing.T) {
 		}, nil
 	}
 
-	options, err := discoverInstallableReleasePrefixes(newProvider, "github.com/acme/tool", "github", providers.FetchOpts{})
+	options, err := discoverInstallableReleasePrefixes("github.com/acme/tool", "github", providers.FetchOpts{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -36,8 +37,8 @@ func TestDiscoverInstallableReleasePrefixes(t *testing.T) {
 	}
 }
 
-func TestSelectReleaseTagPrefixesFailsNonInteractiveAmbiguity(t *testing.T) {
-	_, err := selectReleaseTagPrefixesInteractively([]releasePrefixOption{
+func TestSelectReleasePrefixFailsNonInteractiveAmbiguity(t *testing.T) {
+	_, err := selectReleasePrefix([]releasePrefixOption{
 		{Prefix: "v", LatestTag: "v1.0.0"},
 		{Prefix: "nightly", LatestTag: "v1.1.0-abcd123-nightly"},
 	}, true)
@@ -49,12 +50,12 @@ func TestSelectReleaseTagPrefixesFailsNonInteractiveAmbiguity(t *testing.T) {
 	}
 }
 
-func TestReleaseFetchPrefixPreservesBareStableLane(t *testing.T) {
-	if got := releaseFetchPrefix(""); got != providers.BareReleaseTagPrefix {
-		t.Fatalf("unexpected bare release prefix: %q", got)
-	}
-	if got := releaseFetchPrefix("v"); got != "v" {
-		t.Fatalf("unexpected v release prefix: %q", got)
+func TestSelectReleasePrefixUsesTheOnlyLane(t *testing.T) {
+	for lane, want := range map[string]string{"": providers.BareReleaseTagPrefix, "v": "v"} {
+		got, err := selectReleasePrefix([]releasePrefixOption{{Prefix: lane, LatestTag: "1.0.0"}}, true)
+		if err != nil || got != want {
+			t.Fatalf("selectReleasePrefix(%q) = %q, %v; want %q", lane, got, err, want)
+		}
 	}
 }
 
@@ -134,5 +135,27 @@ func TestExistingBinaryForInstallKeepsPrefixedPrereleaseOnOwnLane(t *testing.T) 
 	}
 	if got := existingBinaryForInstall(bins, "github.com/acme/tool", "", "", "rc"); got == nil || got.Path != "/tmp/tool-bare-rc" {
 		t.Fatalf("unexpected rc match: %+v", got)
+	}
+}
+
+func TestSelectReleasePrefixPromptsWhenInteractive(t *testing.T) {
+	stubInteractive(t, true)
+	previous := selectPrompt
+	t.Cleanup(func() { selectPrompt = previous })
+	var labels []string
+	selectPrompt = func(_ string, got []string) (int, error) {
+		labels = got
+		return 1, nil
+	}
+
+	got, err := selectReleasePrefix([]releasePrefixOption{
+		{Prefix: "v", LatestTag: "v1.0.0"},
+		{Prefix: "", LatestTag: "2.0.0"},
+	}, false)
+	if err != nil || got != providers.BareReleaseTagPrefix {
+		t.Fatalf("selectReleasePrefix = %q, %v; want the bare lane", got, err)
+	}
+	if want := []string{"v (v1.0.0)", "2.0.0"}; !reflect.DeepEqual(labels, want) {
+		t.Fatalf("prompt labels = %v, want %v", labels, want)
 	}
 }

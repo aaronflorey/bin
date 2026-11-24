@@ -1,5 +1,3 @@
-//go:generate go install github.com/golangci/golangci-lint/cmd/golangci-lint
-//go:generate go install github.com/client9/misspell/cmd/misspell
 package main
 
 import (
@@ -9,7 +7,6 @@ import (
 	"github.com/aaronflorey/bin/cmd"
 )
 
-// nolint: gochecknoglobals
 var (
 	version = "dev"
 	commit  = ""

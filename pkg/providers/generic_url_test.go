@@ -35,10 +35,7 @@ func TestGenericURLGetLatestVersionFromRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url parse failed: %v", err)
 	}
-	p, err := newGenericURL(u)
-	if err != nil {
-		t.Fatalf("newGenericURL failed: %v", err)
-	}
+	p := newGenericURL(u)
 
 	info, err := p.GetLatestVersion()
 	if err != nil {
@@ -66,10 +63,7 @@ func TestGenericURLGetLatestVersionFromContentDisposition(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url parse failed: %v", err)
 	}
-	p, err := newGenericURL(u)
-	if err != nil {
-		t.Fatalf("newGenericURL failed: %v", err)
-	}
+	p := newGenericURL(u)
 
 	info, err := p.GetLatestVersion()
 	if err != nil {
@@ -107,10 +101,7 @@ func TestGenericURLGetLatestVersionHeadFallbackToGet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url parse failed: %v", err)
 	}
-	p, err := newGenericURL(u)
-	if err != nil {
-		t.Fatalf("newGenericURL failed: %v", err)
-	}
+	p := newGenericURL(u)
 
 	info, err := p.GetLatestVersion()
 	if err != nil {
@@ -141,10 +132,7 @@ func TestGenericURLGetLatestVersionNoVersionReturnsError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url parse failed: %v", err)
 	}
-	p, err := newGenericURL(u)
-	if err != nil {
-		t.Fatalf("newGenericURL failed: %v", err)
-	}
+	p := newGenericURL(u)
 
 	info, err := p.GetLatestVersion()
 	if err == nil {
@@ -168,10 +156,7 @@ func TestGenericURLFetchReturnsFileNameVersionAndData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("url parse failed: %v", err)
 	}
-	p, err := newGenericURL(u)
-	if err != nil {
-		t.Fatalf("newGenericURL failed: %v", err)
-	}
+	p := newGenericURL(u)
 
 	file, err := p.Fetch(&FetchOpts{})
 	if err != nil {
@@ -197,7 +182,7 @@ func TestGenericURLFetchReturnsFileNameVersionAndData(t *testing.T) {
 	if string(content) != string(payload) {
 		t.Fatalf("unexpected payload: %q", string(content))
 	}
-	if file.SourceAsset != filename || !file.ProcessingUnchanged || file.DownloadIntegrity != nil || file.InstalledIntegrity != nil || file.ExpectedSHA != "" {
+	if file.SourceAsset != filename || file.DownloadIntegrity != nil || file.InstalledIntegrity != nil {
 		t.Fatalf("unexpected generic provenance/integrity: %#v", file)
 	}
 }
@@ -215,10 +200,7 @@ func TestGenericURLFetchRejectsUnsafeFilenameBeforeSanitizing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p, err := newGenericURL(u)
-			if err != nil {
-				t.Fatal(err)
-			}
+			p := newGenericURL(u)
 			file, err := p.Fetch(&FetchOpts{})
 			if err == nil {
 				if closer, ok := file.Data.(io.Closer); ok {
@@ -247,9 +229,9 @@ func TestGenericURLFetchProcessesArchivesAndResolvesMembers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch explicit member: %v", err)
 	}
-	explicitData := file.Data
+	explicitData := file
 	t.Cleanup(func() {
-		if err := closeFileData(explicitData); err != nil {
+		if err := explicitData.Close(); err != nil {
 			t.Errorf("close fetched file: %v", err)
 		}
 	})
@@ -261,9 +243,9 @@ func TestGenericURLFetchProcessesArchivesAndResolvesMembers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch persisted member: %v", err)
 	}
-	persistedData := file.Data
+	persistedData := file
 	t.Cleanup(func() {
-		if err := closeFileData(persistedData); err != nil {
+		if err := persistedData.Close(); err != nil {
 			t.Errorf("close fetched file: %v", err)
 		}
 	})
@@ -287,9 +269,9 @@ func TestGenericURLFetchRecordsArtifactEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	data := file.Data
+	data := file
 	t.Cleanup(func() {
-		if err := closeFileData(data); err != nil {
+		if err := data.Close(); err != nil {
 			t.Errorf("close fetched file: %v", err)
 		}
 	})
@@ -339,9 +321,9 @@ func TestGenericURLFetchCarriesRequestedBundledCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	data := file.Data
+	data := file
 	t.Cleanup(func() {
-		if err := closeFileData(data); err != nil {
+		if err := data.Close(); err != nil {
 			t.Errorf("close fetched file: %v", err)
 		}
 	})
@@ -366,9 +348,9 @@ func TestGenericURLFetchProcessesTarAndRejectsNonRunnablePayload(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Fetch tar: %v", err)
 		}
-		tarData := file.Data
+		tarData := file
 		t.Cleanup(func() {
-			if err := closeFileData(tarData); err != nil {
+			if err := tarData.Close(); err != nil {
 				t.Errorf("close fetched file: %v", err)
 			}
 		})
@@ -416,9 +398,9 @@ func TestGenericURLFetchUsesResponseMetadataAndOneDownload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	fileData := file.Data
+	fileData := file
 	t.Cleanup(func() {
-		if err := closeFileData(fileData); err != nil {
+		if err := fileData.Close(); err != nil {
 			t.Errorf("close fetched file: %v", err)
 		}
 	})
@@ -461,9 +443,9 @@ func TestGenericURLFetchDoesNotForwardBasicAuthAcrossRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	fileData := file.Data
+	fileData := file
 	t.Cleanup(func() {
-		if err := closeFileData(fileData); err != nil {
+		if err := fileData.Close(); err != nil {
 			t.Errorf("close fetched file: %v", err)
 		}
 	})
@@ -504,9 +486,9 @@ func TestGenericURLFetchFilenamePrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Fetch: %v", err)
 			}
-			fileData := file.Data
+			fileData := file
 			t.Cleanup(func() {
-				if err := closeFileData(fileData); err != nil {
+				if err := fileData.Close(); err != nil {
 					t.Errorf("close fetched file: %v", err)
 				}
 			})
@@ -529,9 +511,9 @@ func TestGenericURLFetchExplicitVersionAndSelectionIntent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	fileData := file.Data
+	fileData := file
 	t.Cleanup(func() {
-		if err := closeFileData(fileData); err != nil {
+		if err := fileData.Close(); err != nil {
 			t.Errorf("close fetched file: %v", err)
 		}
 	})
@@ -546,11 +528,7 @@ func newGenericProvider(t *testing.T, rawURL string) Provider {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := newGenericURL(u)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return newGenericURL(u)
 }
 
 func genericArtifactName(prefix, extension string) string {

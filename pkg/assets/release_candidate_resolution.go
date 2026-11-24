@@ -3,16 +3,19 @@ package assets
 import (
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/aaronflorey/bin/pkg/systempackage"
 )
 
 var (
-	ErrNoEligibleReleaseCandidate       = errors.New("no eligible release candidate")
-	ErrAmbiguousReleaseProduct          = errors.New("ambiguous release product")
-	ErrAmbiguousReleaseVariant          = errors.New("ambiguous release variant")
-	ErrIncompatibleReleaseTarget        = errors.New("incompatible release target")
-	ErrInvalidReleaseCandidateSelection = errors.New("invalid release candidate selection")
+	errNoEligibleReleaseCandidate = errors.New("no eligible release candidate")
+	errAmbiguousReleaseProduct    = errors.New("ambiguous release product")
+	errAmbiguousReleaseVariant    = errors.New("ambiguous release variant")
+	errIncompatibleReleaseTarget  = errors.New("incompatible release target")
 )
 
 // ReleaseCandidateResolutionReason identifies a release-candidate resolution
@@ -28,7 +31,8 @@ const (
 )
 
 // ReleaseCandidateResolutionError supports errors.Is as well as reason-based
-// branching. Candidates are sorted candidate IDs where applicable.
+// branching. Candidates are sorted candidate IDs, or product IDs for
+// ambiguous_product.
 type ReleaseCandidateResolutionError struct {
 	Reason     ReleaseCandidateResolutionReason
 	Selection  string
@@ -45,15 +49,13 @@ func (e *ReleaseCandidateResolutionError) Error() string {
 func (e *ReleaseCandidateResolutionError) Unwrap() error {
 	switch e.Reason {
 	case ReleaseCandidateNoEligible:
-		return ErrNoEligibleReleaseCandidate
+		return errNoEligibleReleaseCandidate
 	case ReleaseCandidateAmbiguousProduct:
-		return ErrAmbiguousReleaseProduct
+		return errAmbiguousReleaseProduct
 	case ReleaseCandidateAmbiguousVariant:
-		return ErrAmbiguousReleaseVariant
+		return errAmbiguousReleaseVariant
 	case ReleaseCandidateIncompatible:
-		return ErrIncompatibleReleaseTarget
-	case ReleaseCandidateInvalidSelection:
-		return ErrInvalidReleaseCandidateSelection
+		return errIncompatibleReleaseTarget
 	default:
 		return nil
 	}
@@ -69,10 +71,42 @@ type ReleaseTarget struct {
 }
 
 // ReleasePackageFormat identifies packaging independently from target facts.
-// AppImage has an implied Linux target; other formats are target-neutral here.
+// Packaging that runs only on one operating system also states it as the
+// candidate's implied target.
 type ReleasePackageFormat string
 
-const ReleasePackageFormatAppImage ReleasePackageFormat = "appimage"
+const systemPackageFormat ReleasePackageFormat = "system-package"
+
+// standaloneFormats are executable packagings, other than system packages,
+// that run on one operating system only.
+var standaloneFormats = []struct {
+	suffix string
+	format ReleasePackageFormat
+	os     string
+}{
+	{".appimage", "appimage", "linux"},
+	{".exe", "windows", "windows"},
+}
+
+// packagingSuffixes end the name of an asset whose packaging is not an archive.
+var packagingSuffixes = func() []string {
+	suffixes := slices.Clone(systempackage.Suffixes())
+	for _, format := range standaloneFormats {
+		suffixes = append(suffixes, format.suffix)
+	}
+	return suffixes
+}()
+
+// splitPackagingSuffix separates a lowercase name from its packaging or
+// archive suffix, which may be empty.
+func splitPackagingSuffix(lower string) (stem, suffix string) {
+	for _, candidate := range slices.Concat(packagingSuffixes, archiveSuffixes) {
+		if strings.HasSuffix(lower, candidate) {
+			return strings.TrimSuffix(lower, candidate), candidate
+		}
+	}
+	return lower, ""
+}
 
 // ReleaseCandidate is a provider-independent description of one artifact.
 // Product, target, ABI, CPU variant, and packaging intentionally remain
@@ -86,37 +120,27 @@ type ReleaseCandidate struct {
 	Variant       string
 }
 
-// CPUVariantRule explicitly permits a candidate CPU variant for a requested
-// CPU variant. Without a matching rule, CPU-specific candidates only match the
-// same requested variant and never replace a baseline target.
-type CPUVariantRule struct {
-	Requested string
-	Candidate string
-}
-
-// ReleaseCandidateResolutionRequest describes an intended product and target.
+// releaseCandidateResolutionRequest describes an intended product and target.
 // PackagePreferences are considered only after all compatibility checks.
-type ReleaseCandidateResolutionRequest struct {
-	Product             string
-	Target              ReleaseTarget
-	PackagePreferences  []ReleasePackageFormat
-	ExplicitID          string
-	ExplicitSelection   bool
-	SafeCPUVariantRules []CPUVariantRule
+type releaseCandidateResolutionRequest struct {
+	Product            string
+	Target             ReleaseTarget
+	PackagePreferences []ReleasePackageFormat
+	ExplicitID         string
 }
 
-// ReleaseCandidateResolution is the deterministic result of resolving one
-// release artifact.
-type ReleaseCandidateResolution struct {
+// releaseCandidateResolution is the selected candidate and every candidate that
+// was equally eligible for the request.
+type releaseCandidateResolution struct {
 	Candidate          ReleaseCandidate
 	EligibleCandidates []ReleaseCandidate
 }
 
-// ResolveReleaseCandidate resolves a release artifact without provider,
+// resolveReleaseCandidate resolves a release artifact without provider,
 // filesystem, or prompt state. An explicit selection identifies an artifact,
 // but cannot bypass target or CPU-variant compatibility.
-func ResolveReleaseCandidate(candidates []ReleaseCandidate, request ReleaseCandidateResolutionRequest) (*ReleaseCandidateResolution, error) {
-	if request.ExplicitSelection || request.ExplicitID != "" {
+func resolveReleaseCandidate(candidates []ReleaseCandidate, request releaseCandidateResolutionRequest) (*releaseCandidateResolution, error) {
+	if request.ExplicitID != "" {
 		return resolveExplicitReleaseCandidate(candidates, request)
 	}
 	if len(candidates) == 0 {
@@ -127,7 +151,7 @@ func ResolveReleaseCandidate(candidates []ReleaseCandidate, request ReleaseCandi
 	product := canonicalProduct(request.Product)
 	if product == "" {
 		if len(products) != 1 {
-			return nil, releaseCandidateResolutionError(ReleaseCandidateAmbiguousProduct, "", productIDs(products))
+			return nil, releaseCandidateResolutionError(ReleaseCandidateAmbiguousProduct, "", slices.Sorted(maps.Keys(products)))
 		}
 		for product = range products {
 		}
@@ -139,10 +163,7 @@ func ResolveReleaseCandidate(candidates []ReleaseCandidate, request ReleaseCandi
 	return selectEligibleReleaseCandidate(productCandidates, request)
 }
 
-func resolveExplicitReleaseCandidate(candidates []ReleaseCandidate, request ReleaseCandidateResolutionRequest) (*ReleaseCandidateResolution, error) {
-	if request.ExplicitID == "" {
-		return nil, releaseCandidateResolutionError(ReleaseCandidateInvalidSelection, "", nil)
-	}
+func resolveExplicitReleaseCandidate(candidates []ReleaseCandidate, request releaseCandidateResolutionRequest) (*releaseCandidateResolution, error) {
 	matched := make([]ReleaseCandidate, 0, 1)
 	for _, candidate := range candidates {
 		if candidate.ID == request.ExplicitID {
@@ -158,10 +179,10 @@ func resolveExplicitReleaseCandidate(candidates []ReleaseCandidate, request Rele
 	return selectEligibleReleaseCandidate(matched, request)
 }
 
-func selectEligibleReleaseCandidate(candidates []ReleaseCandidate, request ReleaseCandidateResolutionRequest) (*ReleaseCandidateResolution, error) {
+func selectEligibleReleaseCandidate(candidates []ReleaseCandidate, request releaseCandidateResolutionRequest) (*releaseCandidateResolution, error) {
 	eligible := make([]ReleaseCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if candidateMatchesReleaseTarget(candidate, request.Target, request.SafeCPUVariantRules) {
+		if candidateMatchesReleaseTarget(candidate, request.Target) {
 			eligible = append(eligible, candidate)
 		}
 	}
@@ -169,21 +190,21 @@ func selectEligibleReleaseCandidate(candidates []ReleaseCandidate, request Relea
 		return nil, releaseCandidateResolutionError(ReleaseCandidateIncompatible, request.ExplicitID, candidateIDs(candidates))
 	}
 	eligible = preferExactABI(eligible, request.Target.ABI)
-	eligible = mostSpecificReleaseCandidates(eligible)
+	eligible = mostSpecific(eligible, func(candidate ReleaseCandidate) int { return releaseSpecificity(candidate, true) })
+	eligible = preferExactArchitecture(eligible, request.Target.Architecture)
 	if hasAmbiguousReleaseVariant(eligible) {
 		return nil, releaseCandidateResolutionError(ReleaseCandidateAmbiguousVariant, "", candidateIDs(eligible))
 	}
-	sort.Slice(eligible, func(i, j int) bool {
-		left, right := packagePreference(eligible[i].Format, request.PackagePreferences), packagePreference(eligible[j].Format, request.PackagePreferences)
-		if left != right {
-			return left < right
+	slices.SortFunc(eligible, func(a, b ReleaseCandidate) int {
+		if left, right := packagePreference(a.Format, request.PackagePreferences), packagePreference(b.Format, request.PackagePreferences); left != right {
+			return left - right
 		}
-		if eligible[i].Format != eligible[j].Format {
-			return eligible[i].Format < eligible[j].Format
+		if a.Format != b.Format {
+			return strings.Compare(string(a.Format), string(b.Format))
 		}
-		return eligible[i].ID < eligible[j].ID
+		return strings.Compare(a.ID, b.ID)
 	})
-	return &ReleaseCandidateResolution{Candidate: eligible[0], EligibleCandidates: eligible}, nil
+	return &releaseCandidateResolution{Candidate: eligible[0], EligibleCandidates: eligible}, nil
 }
 
 func preferExactABI(candidates []ReleaseCandidate, requested []string) []ReleaseCandidate {
@@ -200,36 +221,71 @@ func preferExactABI(candidates []ReleaseCandidate, requested []string) []Release
 	return candidates
 }
 
-func mostSpecificReleaseCandidates(candidates []ReleaseCandidate) []ReleaseCandidate {
+// preferExactArchitecture drops the candidates that name only a revision of the
+// requested architecture ("armv7" for "arm") when another candidate names the
+// architecture itself: the plain name is the more specific match for a host of
+// that architecture. Other aliases ("x86_64" for "amd64") are plain synonyms
+// and never break a tie.
+func preferExactArchitecture(candidates []ReleaseCandidate, requested []string) []ReleaseCandidate {
+	if _, ok := canonicalValues(requested, canonicalArchitecture)["arm"]; !ok {
+		return candidates
+	}
+	namesRevisionOnly := func(candidate ReleaseCandidate) bool {
+		tokens, _ := splitName(strings.ToLower(normalizedAssetBasename(candidate.ID)), nameDelimiters)
+		return !slices.Contains(tokens, "arm") && slices.ContainsFunc(tokens, func(token string) bool { return slices.Contains(armRevisions, token) })
+	}
+	plain := slices.DeleteFunc(slices.Clone(candidates), namesRevisionOnly)
+	if len(plain) > 0 {
+		return plain
+	}
+	return candidates
+}
+
+// mostSpecific keeps the items with the highest specificity.
+func mostSpecific[T any](items []T, specificity func(T) int) []T {
 	maximum := -1
-	filtered := make([]ReleaseCandidate, 0, len(candidates))
-	for _, candidate := range candidates {
-		target, _ := mergedCandidateTarget(candidate)
-		specificity := len(canonicalValues(target.OS, canonicalOS)) +
-			len(canonicalValues(target.Architecture, canonicalArchitecture)) +
-			len(canonicalValues(target.ABI, canonicalABI)) +
-			len(canonicalValues(target.CPUVariant, canonicalCPUVariant))
-		if specificity > maximum {
-			maximum, filtered = specificity, filtered[:0]
+	filtered := make([]T, 0, len(items))
+	for _, item := range items {
+		score := specificity(item)
+		if score > maximum {
+			maximum, filtered = score, filtered[:0]
 		}
-		if specificity == maximum {
-			filtered = append(filtered, candidate)
+		if score == maximum {
+			filtered = append(filtered, item)
 		}
 	}
 	return filtered
 }
 
-func candidateMatchesReleaseTarget(candidate ReleaseCandidate, requested ReleaseTarget, rules []CPUVariantRule) bool {
-	target, valid := mergedCandidateTarget(candidate)
-	if !valid {
-		return false
+// releaseSpecificity counts the distinct target facts a candidate states.
+// Release selection compares every fact; compatible-asset listing compares only
+// OS and architecture.
+func releaseSpecificity(candidate ReleaseCandidate, allFacts bool) int {
+	target, _ := mergedCandidateTarget(candidate)
+	specificity := len(canonicalValues(target.OS, canonicalOS)) + len(canonicalValues(target.Architecture, canonicalArchitecture))
+	if allFacts {
+		specificity += len(canonicalValues(target.ABI, canonicalABI)) + len(canonicalValues(target.CPUVariant, canonicalCPUVariant))
 	}
-	return targetFieldMatches(target.OS, requested.OS, canonicalOS) &&
-		targetFieldMatches(target.Architecture, requested.Architecture, canonicalArchitecture) &&
-		abiMatches(target.ABI, requested.ABI) &&
-		cpuVariantMatches(target.CPUVariant, requested.CPUVariant, rules)
+	return specificity
 }
 
+// candidateMatchesReleaseTarget reports whether a candidate can run on the
+// requested target. A CPU-specific candidate never replaces a baseline target.
+func candidateMatchesReleaseTarget(candidate ReleaseCandidate, requested ReleaseTarget) bool {
+	target, valid := mergedCandidateTarget(candidate)
+	return valid && platformFactsMatch(target, requested) && cpuVariantMatches(target.CPUVariant, requested.CPUVariant)
+}
+
+// platformFactsMatch compares the OS, architecture and ABI facts shared by
+// release resolution and persisted-selection matching.
+func platformFactsMatch(actual, requested ReleaseTarget) bool {
+	return targetFieldMatches(actual.OS, requested.OS, canonicalOS) &&
+		targetFieldMatches(actual.Architecture, requested.Architecture, canonicalArchitecture) &&
+		abiMatches(actual.ABI, requested.ABI)
+}
+
+// abiMatches also lets a musl artifact run on a glibc host when the artifact
+// states no other ABI.
 func abiMatches(candidate, requested []string) bool {
 	if targetFieldMatches(candidate, requested, canonicalABI) {
 		return true
@@ -242,10 +298,6 @@ func abiMatches(candidate, requested []string) bool {
 
 func mergedCandidateTarget(candidate ReleaseCandidate) (ReleaseTarget, bool) {
 	implied := candidate.ImpliedTarget
-	if strings.EqualFold(string(candidate.Format), string(ReleasePackageFormatAppImage)) {
-		implied.OS = append([]string(nil), implied.OS...)
-		implied.OS = append(implied.OS, "linux")
-	}
 	if !singleTargetFact(candidate.Target.OS, canonicalOS) ||
 		!singleTargetFact(candidate.Target.Architecture, canonicalArchitecture) ||
 		!singleTargetFact(candidate.Target.ABI, canonicalABI) ||
@@ -268,52 +320,44 @@ func mergedCandidateTarget(candidate ReleaseCandidate) (ReleaseTarget, bool) {
 		targetValuesCompatible(candidate.Target.CPUVariant, implied.CPUVariant, canonicalCPUVariant)
 }
 
+// targetFieldMatches treats a missing fact on either side as "any".
 func targetFieldMatches(candidate, requested []string, canonical func(string) string) bool {
 	candidateValues, requestedValues := canonicalValues(candidate, canonical), canonicalValues(requested, canonical)
 	if len(candidateValues) == 0 || len(requestedValues) == 0 {
 		return true
 	}
-	for value := range candidateValues {
-		if _, ok := requestedValues[value]; ok {
+	return hasCommonKey(candidateValues, requestedValues)
+}
+
+func hasCommonKey(a, b map[string]struct{}) bool {
+	for value := range a {
+		if _, ok := b[value]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-func cpuVariantMatches(candidate, requested []string, rules []CPUVariantRule) bool {
+// cpuVariantMatches requires a CPU-specific candidate to be requested
+// explicitly: a baseline target cannot safely use it.
+func cpuVariantMatches(candidate, requested []string) bool {
 	candidateValues, requestedValues := canonicalValues(candidate, canonicalCPUVariant), canonicalValues(requested, canonicalCPUVariant)
-	if len(candidateValues) == 0 {
-		return true
-	}
-	if len(requestedValues) == 0 { // A baseline target cannot safely use a CPU-specific artifact.
-		return false
-	}
-	for candidateValue := range candidateValues {
-		if _, ok := requestedValues[candidateValue]; ok || hasSafeCPUVariantRule(requestedValues, candidateValue, rules) {
-			return true
-		}
-	}
-	return false
+	return len(candidateValues) == 0 || hasCommonKey(candidateValues, requestedValues)
 }
 
 func hasAmbiguousReleaseVariant(candidates []ReleaseCandidate) bool {
 	variants := make(map[string]struct{})
 	for _, candidate := range candidates {
 		target, _ := mergedCandidateTarget(candidate)
-		for variant := range canonicalValues(target.CPUVariant, canonicalCPUVariant) {
-			variants[variant] = struct{}{}
-		}
+		maps.Copy(variants, canonicalValues(target.CPUVariant, canonicalCPUVariant))
 	}
 	return len(variants) > 1
 }
 
 func mergeTargetValues(explicit, implied []string, canonical func(string) string) []string {
 	values := canonicalValues(explicit, canonical)
-	for value := range canonicalValues(implied, canonical) {
-		values[value] = struct{}{}
-	}
-	return mapKeys(values)
+	maps.Copy(values, canonicalValues(implied, canonical))
+	return slices.Sorted(maps.Keys(values))
 }
 
 func targetValuesCompatible(explicit, implied []string, canonical func(string) string) bool {
@@ -327,36 +371,13 @@ func singleTargetFact(values []string, canonical func(string) string) bool {
 	return len(canonicalValues(values, canonical)) <= 1
 }
 
-func hasSafeCPUVariantRule(requested map[string]struct{}, candidate string, rules []CPUVariantRule) bool {
-	for _, rule := range rules {
-		if canonicalCPUVariant(rule.Candidate) != candidate {
-			continue
-		}
-		if _, ok := requested[canonicalCPUVariant(rule.Requested)]; ok {
-			return true
-		}
-	}
-	return false
-}
-
+// packagePreference ranks format by its position in preferences; formats
+// that are not listed rank last.
 func packagePreference(format ReleasePackageFormat, preferences []ReleasePackageFormat) int {
-	seen := make(map[string]struct{}, len(preferences))
-	index := 0
-	for _, preferred := range preferences {
-		value := strings.ToLower(strings.TrimSpace(string(preferred)))
-		if value == "" {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		if strings.EqualFold(string(format), value) {
-			return index
-		}
-		index++
+	if index := slices.Index(preferences, format); index >= 0 {
+		return index
 	}
-	return index
+	return len(preferences)
 }
 
 func groupReleaseCandidatesByProduct(candidates []ReleaseCandidate) map[string][]ReleaseCandidate {
@@ -368,21 +389,12 @@ func groupReleaseCandidatesByProduct(candidates []ReleaseCandidate) map[string][
 	return products
 }
 
-func productIDs(products map[string][]ReleaseCandidate) []string {
-	ids := make([]string, 0, len(products))
-	for product := range products {
-		ids = append(ids, product)
-	}
-	sort.Strings(ids)
-	return ids
-}
-
 func candidateIDs(candidates []ReleaseCandidate) []string {
 	ids := make([]string, 0, len(candidates))
 	for _, candidate := range candidates {
 		ids = append(ids, candidate.ID)
 	}
-	sort.Strings(ids)
+	slices.Sort(ids)
 	return ids
 }
 
@@ -400,65 +412,6 @@ func canonicalValues(values []string, canonical func(string) string) map[string]
 	return result
 }
 
-func mapKeys(values map[string]struct{}) []string {
-	keys := make([]string, 0, len(values))
-	for value := range values {
-		keys = append(keys, value)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func canonicalProduct(value string) string    { return strings.ToLower(strings.TrimSpace(value)) }
-func canonicalCPUVariant(value string) string { return strings.ToLower(strings.TrimSpace(value)) }
-
-func canonicalOS(value string) string {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "macos", "macosx", "osx", "apple", "darwin":
-		return "darwin"
-	case "win", "win32", "win64", "windows":
-		return "windows"
-	case "manylinux", "linux", "linux32", "linux64":
-		return "linux"
-	default:
-		return strings.ToLower(strings.TrimSpace(value))
-	}
-}
-
-func canonicalArchitecture(value string) string {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "x86_64", "x64", "64bit", "amd64":
-		return "amd64"
-	case "aarch64", "arm64":
-		return "arm64"
-	case "i386", "i586", "i686", "x86", "386", "32bit":
-		return "386"
-	case "powerpc64":
-		return "ppc64"
-	case "powerpc64le":
-		return "ppc64le"
-	case "riscv64gc":
-		return "riscv64"
-	case "mips64el":
-		return "mips64le"
-	case "mipsel":
-		return "mipsle"
-	case "loongarch64":
-		return "loong64"
-	default:
-		return strings.ToLower(strings.TrimSpace(value))
-	}
-}
-
-func canonicalABI(value string) string {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "gnu", "glibc":
-		return "glibc"
-	default:
-		return strings.ToLower(strings.TrimSpace(value))
-	}
-}
-
 // describeReleaseCandidate derives the facts that affect release selection
 // from an asset name. Transport metadata deliberately does not participate.
 func describeReleaseCandidate(asset *Asset, intendedProduct string) ReleaseCandidate {
@@ -469,58 +422,49 @@ func describeReleaseCandidate(asset *Asset, intendedProduct string) ReleaseCandi
 		candidate.Product = canonicalProduct(intendedProduct)
 	}
 
-	for _, token := range knownOSTokens {
-		if containsDelimitedToken(lower, token) {
-			candidate.Target.OS = append(candidate.Target.OS, canonicalOS(token))
-		}
-	}
-	for _, token := range knownArchTokens {
-		if containsReleaseArchitectureToken(lower, token) {
-			candidate.Target.Architecture = append(candidate.Target.Architecture, canonicalArchitecture(token))
-		}
-	}
-	for _, token := range knownLibCTokens {
-		if containsDelimitedToken(lower, token) {
-			candidate.Target.ABI = append(candidate.Target.ABI, canonicalABI(token))
-		}
-	}
-	for _, token := range knownCPUVariantTokens {
-		if containsDelimitedToken(lower, token) {
-			candidate.Target.CPUVariant = append(candidate.Target.CPUVariant, canonicalCPUVariant(token))
-		}
+	candidate.Target = ReleaseTarget{
+		OS:           namedTargetFacts(lower, osTable),
+		Architecture: namedTargetFacts(lower, archTable),
+		ABI:          namedTargetFacts(lower, abiTable),
+		CPUVariant:   namedTargetFacts(lower, cpuVariantTable),
 	}
 
-	switch {
-	case strings.HasSuffix(lower, ".appimage"):
-		candidate.Format = ReleasePackageFormatAppImage
-	case strings.HasSuffix(lower, ".exe"), strings.HasSuffix(lower, ".msi"):
-		candidate.Format = ReleasePackageFormat("windows")
-		candidate.ImpliedTarget.OS = []string{"windows"}
-	case strings.HasSuffix(lower, ".dmg"):
-		candidate.Format = ReleasePackageFormat("dmg")
-		candidate.ImpliedTarget.OS = []string{"darwin"}
-	case strings.HasSuffix(lower, ".deb"), strings.HasSuffix(lower, ".rpm"), strings.HasSuffix(lower, ".apk"), strings.HasSuffix(lower, ".flatpak"), strings.Contains(lower, ".pkg.tar"):
-		candidate.Format = ReleasePackageFormat("system-package")
-		candidate.ImpliedTarget.OS = []string{"linux"}
-	default:
-		candidate.Format = ReleasePackageFormat(releaseAssetFormat(lower))
+	candidate.Format = ReleasePackageFormat(releaseAssetFormat(lower))
+	if packageOS := systempackage.FileOS(lower); packageOS != "" {
+		candidate.Format = systemPackageFormat
+		candidate.ImpliedTarget.OS = []string{packageOS}
+	} else if i := slices.IndexFunc(standaloneFormats, func(format struct {
+		suffix string
+		format ReleasePackageFormat
+		os     string
+	}) bool {
+		return strings.HasSuffix(lower, format.suffix)
+	}); i >= 0 {
+		candidate.Format = standaloneFormats[i].format
+		candidate.ImpliedTarget.OS = []string{standaloneFormats[i].os}
 	}
 	candidate.Variant = releaseBuildVariant(lower, candidate.Product)
 	return candidate
 }
 
+// namedTargetFacts returns the canonical facts of every table spelling that
+// name states as a token, without repeating a fact stated twice.
+func namedTargetFacts(name string, table aliasTable) []string {
+	tokens, _ := splitName(name, nameDelimiters)
+	var facts []string
+	for _, token := range table.tokens {
+		if fact := table.normalize(token); slices.Contains(tokens, token) && !slices.Contains(facts, fact) {
+			facts = append(facts, fact)
+		}
+	}
+	return facts
+}
+
 // releaseBuildVariant retains build qualifiers after removing product, release
 // version, packaging, and target tokens. Numeric ABI qualifiers remain intact.
 func releaseBuildVariant(name, product string) string {
-	format := releaseAssetFormat(name)
-	if format != "standalone" {
-		name = strings.TrimSuffix(name, "."+format)
-	}
-	for _, suffix := range []string{".appimage", ".exe", ".msi", ".dmg", ".deb", ".rpm", ".apk"} {
-		name = strings.TrimSuffix(name, suffix)
-	}
-	name = strings.ReplaceAll(name, "x86_64", "amd64")
-	parts := strings.FieldsFunc(name, func(r rune) bool { return r == '-' || r == '_' })
+	name, _ = splitPackagingSuffix(name)
+	parts, _ := splitName(name, "-_")
 	productParts := strings.Split(product, "-")
 	for len(parts) > 0 && len(productParts) > 0 && parts[0] == productParts[0] {
 		parts, productParts = parts[1:], productParts[1:]
@@ -528,20 +472,17 @@ func releaseBuildVariant(name, product string) string {
 	var variant []string
 	targetSeen := false
 	for _, part := range parts {
-		// Some archives join their release version and OS with a dot.
-		if !targetSeen {
-			for dot := strings.LastIndex(part, "."); dot > 0; dot = strings.LastIndex(part[:dot], ".") {
-				if isVersionToken(part[:dot]) && isReleaseTargetToken(part[dot+1:]) {
-					part = part[dot+1:]
-					break
-				}
-			}
-		}
-		if isReleaseTargetToken(part) || part == "unknown" || part == "pc" || part == "msvc" {
+		// Recorded variants spell the architecture "amd64".
+		part = strings.ReplaceAll(part, "x86_64", "amd64")
+		if !targetSeen && joinsVersionAndTarget(part) {
 			targetSeen = true
 			continue
 		}
-		if !targetSeen && (isVersionToken(part) || isNightlyVersionToken(part)) {
+		if isPlatformToken(part) || isTripleFillerToken(part) {
+			targetSeen = true
+			continue
+		}
+		if !targetSeen && isVersionToken(part) {
 			continue
 		}
 		variant = append(variant, part)
@@ -549,97 +490,60 @@ func releaseBuildVariant(name, product string) string {
 	return strings.Join(variant, "-")
 }
 
-// isNightlyVersionToken recognizes date/build-qualified nightly versions such
-// as nightly.20261007.2787. These identify a release, not a reusable build
-// variant that should constrain future updates.
-func isNightlyVersionToken(token string) bool {
-	parts := strings.Split(strings.ToLower(strings.TrimSpace(token)), ".")
-	if len(parts) < 2 || parts[0] != "nightly" {
-		return false
-	}
-	for _, part := range parts[1:] {
-		if part == "" {
-			return false
-		}
-		for _, character := range part {
-			if character < '0' || character > '9' {
-				return false
-			}
-		}
-	}
-	return true
+// versionPattern matches a release version: a dotted number with an optional
+// "v" ("1.2.3", "v2", "20261007"), optionally followed by a numbered prerelease
+// qualifier ("2.0.0rc1"), or a numbered prerelease qualifier alone ("beta.1",
+// "rc2", "nightly.20261007.2787"). A token that merely starts with a digit
+// ("2fa", "3d", "7zz") is a name, and a bare "beta" is a build variant.
+var versionPattern = func() *regexp.Regexp {
+	const qualifier = `(?:alpha|beta|rc|preview|pre|dev|snapshot|canary|nightly)\.?\d+(?:\.\d+)*`
+	return regexp.MustCompile(`^(?:v?\d+(?:\.\d+)*(?:` + qualifier + `)?|` + qualifier + `)$`)
+}()
+
+func isVersionToken(token string) bool {
+	return versionPattern.MatchString(strings.ToLower(token))
 }
 
-func containsReleaseArchitectureToken(name, token string) bool {
-	// Short aliases are valid targets in their own right, but must not turn a
-	// longer alias into contradictory architecture facts.
-	if token == "x86" && strings.Contains(name, "x86_64") {
-		return false
-	}
-	if token == "arm" && (strings.Contains(name, "arm64") || strings.Contains(name, "armv6") || strings.Contains(name, "armv7")) {
-		return false
-	}
-	return containsDelimitedToken(name, token)
-}
-
-func releaseProduct(name string) string {
-	base := strings.TrimSuffix(strings.ToLower(normalizedAssetBasename(name)), ".appimage")
-	parts := strings.FieldsFunc(base, func(r rune) bool {
-		return r == '-' || r == '_' || r == '.'
-	})
-	product := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if part == "" || isReleaseTargetToken(part) || isReleaseVersionToken(part) {
-			break
-		}
-		product = append(product, part)
-	}
-	result := strings.Join(product, "-")
-	for _, alias := range []string{"-cli", "-client", "-mcp"} {
-		result = strings.TrimSuffix(result, alias)
-	}
-	return result
-}
-
-func isReleaseTargetToken(token string) bool {
-	for _, prefix := range []string{"linux", "win"} {
-		if strings.HasPrefix(token, prefix) && len(token) > len(prefix) {
-			allDigits := true
-			for _, ch := range token[len(prefix):] {
-				allDigits = allDigits && ch >= '0' && ch <= '9'
-			}
-			if allDigits {
-				return true
-			}
-		}
-	}
-	for _, known := range append(append([]string{}, knownOSTokens...), knownArchTokens...) {
-		if canonicalOS(token) == canonicalOS(known) || canonicalArchitecture(token) == canonicalArchitecture(known) {
-			return true
-		}
-	}
-	for _, known := range knownLibCTokens {
-		if token == known {
-			return true
-		}
-	}
-	for _, known := range knownCPUVariantTokens {
-		if token == known {
+// joinsVersionAndTarget reports whether part is a release version followed by
+// target tokens, all joined with dots ("v3.9.1.linux.amd64").
+func joinsVersionAndTarget(part string) bool {
+	segments := strings.Split(part, ".")
+	for i := 1; i < len(segments); i++ {
+		if isVersionToken(strings.Join(segments[:i], ".")) && !slices.ContainsFunc(segments[i:], func(segment string) bool {
+			return !isPlatformToken(segment) && !isTripleFillerToken(segment)
+		}) {
 			return true
 		}
 	}
 	return false
 }
 
-var knownCPUVariantTokens = []string{"avx512", "avx2", "avx", "neon"}
-
-func isReleaseVersionToken(token string) bool {
-	token = strings.TrimPrefix(token, "v")
-	return len(token) > 0 && token[0] >= '0' && token[0] <= '9'
+func releaseProduct(name string) string {
+	base, _ := splitPackagingSuffix(strings.ToLower(normalizedAssetBasename(name)))
+	parts, _ := splitName(base, "-_.")
+	product := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if isPlatformToken(part) || isVersionToken(part) {
+			break
+		}
+		product = append(product, part)
+	}
+	return trimProductAliases(strings.Join(product, "-"))
 }
 
+func trimProductAliases(product string) string {
+	for _, alias := range []string{"-cli", "-client", "-mcp"} {
+		product = strings.TrimSuffix(product, alias)
+	}
+	return product
+}
+
+// archiveSuffixes are the compression and archive endings, longest first.
+var archiveSuffixes = []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".zip", ".gz", ".xz", ".bz2", ".zst", ".tar"}
+
 func releaseAssetFormat(name string) string {
-	for _, suffix := range []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".zip", ".gz", ".xz", ".bz2", ".zst", ".tar"} {
+	name = strings.ToLower(name)
+	for _, suffix := range archiveSuffixes {
 		if strings.HasSuffix(name, suffix) {
 			return strings.TrimPrefix(suffix, ".")
 		}

@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,7 +18,7 @@ import (
 func assertConfigFileMode(t *testing.T, configPath string) {
 	t.Helper()
 
-	if !supportsConfigFileMode() {
+	if runtime.GOOS == "windows" {
 		t.Skip("permission bits are not stable on Windows")
 	}
 
@@ -30,130 +32,6 @@ func assertConfigFileMode(t *testing.T, configPath string) {
 	}
 }
 
-func TestGetArchIncludesAliases(t *testing.T) {
-	archs := GetArch()
-	contains := func(v string) bool {
-		for _, arch := range archs {
-			if arch == v {
-				return true
-			}
-		}
-		return false
-	}
-
-	if !contains(runtime.GOARCH) {
-		t.Fatalf("expected GetArch to include runtime arch %s, got %v", runtime.GOARCH, archs)
-	}
-
-	if runtime.GOARCH == "amd64" {
-		if !contains("x86_64") {
-			t.Fatalf("expected amd64 aliases to include x86_64, got %v", archs)
-		}
-		if !contains("x64") {
-			t.Fatalf("expected amd64 aliases to include x64, got %v", archs)
-		}
-	}
-
-	if runtime.GOARCH == "arm64" && !contains("aarch64") {
-		t.Fatalf("expected arm64 aliases to include aarch64, got %v", archs)
-	}
-}
-
-func resetLibCCache() {
-	linuxLibCOnce = sync.Once{}
-	linuxLibCCached = nil
-}
-
-func TestDetectLinuxLibC(t *testing.T) {
-	originalStat := osStat
-	originalGlob := globFiles
-	defer func() {
-		osStat = originalStat
-		globFiles = originalGlob
-		resetLibCCache()
-	}()
-
-	t.Run("alpine prefers musl", func(t *testing.T) {
-		resetLibCCache()
-		osStat = func(name string) (fs.FileInfo, error) {
-			if name == "/etc/alpine-release" {
-				return nil, nil
-			}
-			return nil, errors.New("not found")
-		}
-		globFiles = func(pattern string) ([]string, error) {
-			return nil, errors.New("should not be called")
-		}
-
-		if libc := detectLinuxLibC(); len(libc) != 1 || libc[0] != "musl" {
-			t.Fatalf("expected musl, got %v", libc)
-		}
-	})
-
-	t.Run("musl loader marker prefers musl", func(t *testing.T) {
-		resetLibCCache()
-		osStat = func(name string) (fs.FileInfo, error) {
-			return nil, errors.New("not found")
-		}
-		globFiles = func(pattern string) ([]string, error) {
-			if pattern == "/lib/ld-musl*" {
-				return []string{"/lib/ld-musl-x86_64.so.1"}, nil
-			}
-			return nil, nil
-		}
-
-		if libc := detectLinuxLibC(); len(libc) != 1 || libc[0] != "musl" {
-			t.Fatalf("expected musl, got %v", libc)
-		}
-	})
-
-	t.Run("default prefers glibc aliases", func(t *testing.T) {
-		resetLibCCache()
-		osStat = func(name string) (fs.FileInfo, error) {
-			return nil, errors.New("not found")
-		}
-		globFiles = func(pattern string) ([]string, error) {
-			return nil, nil
-		}
-
-		libc := detectLinuxLibC()
-		if len(libc) != 2 || libc[0] != "glibc" || libc[1] != "gnu" {
-			t.Fatalf("expected glibc aliases, got %v", libc)
-		}
-	})
-
-	for _, loader := range []string{
-		"/lib64/ld-linux-x86-64.so.2",
-		"/lib/ld-linux-aarch64.so.1",
-		"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-		"/lib/ld64.so.1",
-		"/lib64/ld64.so.2",
-	} {
-		t.Run("glibc with musl alongside "+loader, func(t *testing.T) {
-			osStat = func(name string) (fs.FileInfo, error) {
-				return nil, os.ErrNotExist
-			}
-			globFiles = func(pattern string) ([]string, error) {
-				var matches []string
-				for _, name := range []string{loader, "/lib/ld-musl-x86_64.so.1"} {
-					matched, err := filepath.Match(pattern, name)
-					if err != nil {
-						return nil, err
-					}
-					if matched {
-						matches = append(matches, name)
-					}
-				}
-				return matches, nil
-			}
-
-			if libc := detectLinuxLibC(); len(libc) != 2 || libc[0] != "glibc" || libc[1] != "gnu" {
-				t.Fatalf("expected glibc aliases with both loaders installed, got %v", libc)
-			}
-		})
-	}
-}
-
 func TestCheckAndLoadAllowsFreshBINCONFIGPath(t *testing.T) {
 	t.Cleanup(func() {
 		cfg = config{}
@@ -164,7 +42,7 @@ func TestCheckAndLoadAllowsFreshBINCONFIGPath(t *testing.T) {
 	t.Setenv("BIN_CONFIG", configPath)
 	t.Setenv("BIN_EXE_DIR", defaultPath)
 
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("CheckAndLoad returned error: %v", err)
 	}
 
@@ -204,7 +82,7 @@ func TestBinaryIntegrityRecordsLoadAndCloneWithoutMigration(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(oldConfig), 0o600); err != nil {
 		t.Fatalf("write old config: %v", err)
 	}
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("load old config: %v", err)
 	}
 	if got := cfg.Bins["/tmp/old"]; got == nil || got.DownloadIntegrity != nil || got.InstalledIntegrity != nil {
@@ -215,7 +93,7 @@ func TestBinaryIntegrityRecordsLoadAndCloneWithoutMigration(t *testing.T) {
 		Path: "/tmp/new", Hash: "installed-sha", DownloadIntegrity: &IntegrityRecord{Algorithm: "sha256", Scope: "download", Result: "verified"},
 		InstalledIntegrity: &IntegrityRecord{Algorithm: "sha256", Observed: "installed-sha", Scope: "installed", Result: "verified"},
 	}
-	if err := UpsertBinary(bin); err != nil {
+	if err := UpsertBinaries(bin); err != nil {
 		t.Fatalf("upsert binary: %v", err)
 	}
 	bin.DownloadIntegrity.Result = "changed"
@@ -225,7 +103,7 @@ func TestBinaryIntegrityRecordsLoadAndCloneWithoutMigration(t *testing.T) {
 		t.Fatalf("upsert retained caller-owned integrity pointers: %#v", stored)
 	}
 
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("reload config: %v", err)
 	}
 	stored = cfg.Bins[bin.Path]
@@ -245,7 +123,7 @@ func TestBinarySelectionIntentLoadsClonesAndPersists(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte(oldConfig), 0o600); err != nil {
 		t.Fatalf("write old config: %v", err)
 	}
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("load old config: %v", err)
 	}
 	if got := cfg.Bins["/tmp/old"]; got == nil || got.SelectionIntent != nil {
@@ -271,7 +149,7 @@ func TestBinarySelectionIntentLoadsClonesAndPersists(t *testing.T) {
 	if bin.SelectionIntent.Target.CPUVariant != "avx2" {
 		t.Fatalf("clone mutated source selection intent: %#v", bin.SelectionIntent)
 	}
-	if err := UpsertBinary(bin); err != nil {
+	if err := UpsertBinaries(bin); err != nil {
 		t.Fatalf("upsert binary: %v", err)
 	}
 	bin.SelectionIntent.ArchiveMember = "changed/tool"
@@ -280,7 +158,7 @@ func TestBinarySelectionIntentLoadsClonesAndPersists(t *testing.T) {
 		t.Fatalf("upsert retained caller-owned selection intent: %#v", stored)
 	}
 
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("reload config: %v", err)
 	}
 	stored = cfg.Bins[bin.Path]
@@ -310,11 +188,11 @@ func TestCompletionOwnershipClonesAndSurvivesOrdinaryUpdates(t *testing.T) {
 	if *initial.CompletionShell != "bash" || initial.CompletionOwnership["bash"].SHA256 != "bash-hash" || initial.CompletionOwnership["zsh"] == nil {
 		t.Fatalf("clone mutated source completion settings: %#v", initial)
 	}
-	if err := UpsertBinary(initial); err != nil {
+	if err := UpsertBinaries(initial); err != nil {
 		t.Fatalf("seed binary: %v", err)
 	}
 
-	if err := UpsertBinary(&Binary{Path: path, Version: "2.0.0"}); err != nil {
+	if err := UpsertBinaries(&Binary{Path: path, Version: "2.0.0"}); err != nil {
 		t.Fatalf("update binary: %v", err)
 	}
 	if got := cfg.Bins[path]; got == nil || got.Version != "2.0.0" || got.CompletionShell == nil || *got.CompletionShell != "bash" || got.CompletionOwnership["bash"].SHA256 != "bash-hash" || got.CompletionOwnership["zsh"].SHA256 != "zsh-hash" {
@@ -322,9 +200,12 @@ func TestCompletionOwnershipClonesAndSurvivesOrdinaryUpdates(t *testing.T) {
 	}
 
 	if err := CommitBinaryTransaction(BinaryTransaction{
-		ID: "completion-owner", Intended: &Binary{Path: path, Version: "3.0.0"},
-		Publish:  func(*Binary) error { return nil },
-		Rollback: func(*Binary) error { return nil },
+		Cleanup:                 func() error { return nil },
+		DestinationPath:         path,
+		ReserveRollbackArtifact: reserveRollback(path, "completion-owner"),
+		ID:                      "completion-owner", Intended: &Binary{Path: path, Version: "3.0.0"},
+		Publish:  func() error { return nil },
+		Rollback: func() error { return nil },
 	}); err != nil {
 		t.Fatalf("transaction update: %v", err)
 	}
@@ -333,7 +214,7 @@ func TestCompletionOwnershipClonesAndSurvivesOrdinaryUpdates(t *testing.T) {
 	}
 
 	off := ""
-	if err := UpsertBinary(&Binary{Path: path, Version: "4.0.0", CompletionShell: &off}); err != nil {
+	if err := UpsertBinaries(&Binary{Path: path, Version: "4.0.0", CompletionShell: &off}); err != nil {
 		t.Fatalf("disable automatic completions: %v", err)
 	}
 	if got := cfg.Bins[path]; got == nil || got.CompletionShell != nil {
@@ -341,7 +222,7 @@ func TestCompletionOwnershipClonesAndSurvivesOrdinaryUpdates(t *testing.T) {
 	}
 
 	cfg = config{}
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("reload config: %v", err)
 	}
 	if got := cfg.Bins[path]; got == nil || got.CompletionShell != nil || got.CompletionOwnership["bash"].Path != ownership["bash"].Path || got.CompletionOwnership["zsh"].SHA256 != "zsh-hash" {
@@ -368,7 +249,7 @@ func TestCheckAndLoadDoesNotRewriteExistingConfigWithoutDefaultPath(t *testing.T
 		t.Fatalf("failed to stat seeded config file: %v", err)
 	}
 
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("CheckAndLoad returned error: %v", err)
 	}
 
@@ -389,7 +270,7 @@ func TestCheckAndLoadDoesNotRewriteExistingConfigWithoutDefaultPath(t *testing.T
 		t.Fatalf("failed to stat config file after load: %v", err)
 	}
 
-	if supportsConfigFileMode() && afterInfo.Mode().Perm() != beforeInfo.Mode().Perm() {
+	if runtime.GOOS != "windows" && afterInfo.Mode().Perm() != beforeInfo.Mode().Perm() {
 		t.Fatalf("expected config mode to remain %04o, got %04o", beforeInfo.Mode().Perm(), afterInfo.Mode().Perm())
 	}
 }
@@ -404,7 +285,7 @@ func TestUpsertBinaryPersistsValidConfig(t *testing.T) {
 	t.Setenv("BIN_CONFIG", configPath)
 	t.Setenv("BIN_EXE_DIR", defaultPath)
 
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("CheckAndLoad returned error: %v", err)
 	}
 
@@ -413,7 +294,7 @@ func TestUpsertBinaryPersistsValidConfig(t *testing.T) {
 		Version: "1.2.3",
 		URL:     "https://example.test/tool",
 	}
-	if err := UpsertBinary(binary); err != nil {
+	if err := UpsertBinaries(binary); err != nil {
 		t.Fatalf("UpsertBinary returned error: %v", err)
 	}
 	assertConfigFileMode(t, configPath)
@@ -475,7 +356,7 @@ func TestUpsertBinaryReloadsLatestOnDiskState(t *testing.T) {
 	t.Setenv("BIN_CONFIG", configPath)
 	t.Setenv("BIN_EXE_DIR", defaultPath)
 
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("CheckAndLoad returned error: %v", err)
 	}
 
@@ -502,7 +383,7 @@ func TestUpsertBinaryReloadsLatestOnDiskState(t *testing.T) {
 		Version: "2.0.0",
 		URL:     "https://example.test/new-binary",
 	}
-	if err := UpsertBinary(newBinary); err != nil {
+	if err := UpsertBinaries(newBinary); err != nil {
 		t.Fatalf("UpsertBinary returned error: %v", err)
 	}
 	assertConfigFileMode(t, configPath)
@@ -545,7 +426,7 @@ func TestCheckAndLoadUsesXDGConfigHome(t *testing.T) {
 	t.Setenv("BIN_EXE_DIR", defaultPath)
 	t.Setenv("BIN_CONFIG", "")
 
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("CheckAndLoad returned error: %v", err)
 	}
 
@@ -555,38 +436,51 @@ func TestCheckAndLoadUsesXDGConfigHome(t *testing.T) {
 	}
 }
 
-func TestGetHooksFiltersByType(t *testing.T) {
+func TestRunHooksRunsOnlyHooksOfTheRequestedType(t *testing.T) {
 	t.Cleanup(func() {
 		cfg = config{}
 	})
 
-	cfg.Hooks = []RunHook{
-		{Type: PreInstall, Command: "pre"},
-		{Type: PostInstall, Command: "post"},
+	marker := filepath.Join(t.TempDir(), "ran")
+	touch := func(name string) RunHook {
+		return RunHook{Command: os.Args[0], Args: []string{"-test.run=TestConfigHookHelperProcess", "--", "touch", marker + "-" + name}}
 	}
+	pre, post := touch("pre"), touch("post")
+	pre.Type, post.Type = PreInstall, PostInstall
+	cfg.Hooks = []RunHook{pre, post}
 
-	hooks := GetHooks(PreInstall)
-	if len(hooks) != 1 {
-		t.Fatalf("expected 1 pre-install hook, got %d", len(hooks))
+	if err := RunHooks(PreInstall); err != nil {
+		t.Fatalf("RunHooks: %v", err)
 	}
-	if hooks[0].Command != "pre" {
-		t.Fatalf("unexpected hook command: %q", hooks[0].Command)
+	if _, err := os.Stat(marker + "-pre"); err != nil {
+		t.Fatalf("pre-install hook did not run: %v", err)
+	}
+	if _, err := os.Stat(marker + "-post"); !os.IsNotExist(err) {
+		t.Fatalf("post-install hook ran for pre-install: %v", err)
 	}
 }
 
-func TestExecuteHooksReturnsCommandOutputOnFailure(t *testing.T) {
-	hooks := []RunHook{{
+func TestRunHooksReturnsCommandOutputAndExitError(t *testing.T) {
+	t.Cleanup(func() {
+		cfg = config{}
+	})
+
+	cfg.Hooks = []RunHook{{
 		Type:    PreInstall,
 		Command: os.Args[0],
 		Args:    []string{"-test.run=TestConfigHookHelperProcess", "--", "fail"},
 	}}
 
-	err := ExecuteHooks(hooks)
+	err := RunHooks(PreInstall)
 	if err == nil {
-		t.Fatal("expected ExecuteHooks to fail")
+		t.Fatal("expected RunHooks to fail")
 	}
 	if !strings.Contains(err.Error(), "hook failure output") {
 		t.Fatalf("expected hook output in error, got: %v", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 {
+		t.Fatalf("expected the hook's exit error to stay inspectable, got: %v", err)
 	}
 }
 
@@ -598,77 +492,42 @@ func TestConfigHookHelperProcess(t *testing.T) {
 				fmt.Fprint(os.Stderr, "hook failure output")
 				os.Exit(7)
 			}
+			if args[i+1] == "touch" && i+2 < len(args) {
+				if err := os.WriteFile(args[i+2], nil, 0o600); err != nil {
+					os.Exit(1)
+				}
+			}
 			break
 		}
 	}
 }
 
-func TestCheckAndLoadDefaultsUseGHAuthToTrue(t *testing.T) {
-	t.Cleanup(func() {
-		cfg = config{}
-	})
+func TestCheckAndLoadUseGHAuth(t *testing.T) {
+	for name, test := range map[string]struct {
+		content string
+		want    bool
+	}{
+		"absent key defaults to true": {content: "{}\n", want: true},
+		"explicit false stays false":  {content: `{"use_gh_for_github_token": false}` + "\n", want: false},
+		"explicit true":               {content: `{"use_gh_for_github_token": true}` + "\n", want: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { cfg = config{} })
 
-	configPath := filepath.Join(t.TempDir(), "config.json")
-	defaultPath := filepath.Join(t.TempDir(), "bin")
-	t.Setenv("BIN_CONFIG", configPath)
-	t.Setenv("BIN_EXE_DIR", defaultPath)
+			configPath := filepath.Join(t.TempDir(), "config.json")
+			t.Setenv("BIN_CONFIG", configPath)
+			t.Setenv("BIN_EXE_DIR", filepath.Join(t.TempDir(), "bin"))
+			if err := os.WriteFile(configPath, []byte(test.content), 0o644); err != nil {
+				t.Fatalf("failed to seed config file: %v", err)
+			}
 
-	if err := os.WriteFile(configPath, []byte("{}\n"), 0o644); err != nil {
-		t.Fatalf("failed to seed config file: %v", err)
-	}
-
-	if err := CheckAndLoad(); err != nil {
-		t.Fatalf("CheckAndLoad returned error: %v", err)
-	}
-
-	if !cfg.UseGHAuth {
-		t.Fatalf("expected UseGHAuth to default to true when key is absent, got false")
-	}
-}
-
-func TestCheckAndLoadHonorsExplicitUseGHAuthFalse(t *testing.T) {
-	t.Cleanup(func() {
-		cfg = config{}
-	})
-
-	configPath := filepath.Join(t.TempDir(), "config.json")
-	defaultPath := filepath.Join(t.TempDir(), "bin")
-	t.Setenv("BIN_CONFIG", configPath)
-	t.Setenv("BIN_EXE_DIR", defaultPath)
-
-	if err := os.WriteFile(configPath, []byte(`{"use_gh_for_github_token": false}`+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to seed config file: %v", err)
-	}
-
-	if err := CheckAndLoad(); err != nil {
-		t.Fatalf("CheckAndLoad returned error: %v", err)
-	}
-
-	if cfg.UseGHAuth {
-		t.Fatalf("expected UseGHAuth to stay false when explicitly set, got true")
-	}
-}
-
-func TestCheckAndLoadHonorsExplicitUseGHAuthTrue(t *testing.T) {
-	t.Cleanup(func() {
-		cfg = config{}
-	})
-
-	configPath := filepath.Join(t.TempDir(), "config.json")
-	defaultPath := filepath.Join(t.TempDir(), "bin")
-	t.Setenv("BIN_CONFIG", configPath)
-	t.Setenv("BIN_EXE_DIR", defaultPath)
-
-	if err := os.WriteFile(configPath, []byte(`{"use_gh_for_github_token": true}`+"\n"), 0o644); err != nil {
-		t.Fatalf("failed to seed config file: %v", err)
-	}
-
-	if err := CheckAndLoad(); err != nil {
-		t.Fatalf("CheckAndLoad returned error: %v", err)
-	}
-
-	if !cfg.UseGHAuth {
-		t.Fatalf("expected UseGHAuth to be true when explicitly set, got false")
+			if err := CheckAndLoad(nil); err != nil {
+				t.Fatalf("CheckAndLoad returned error: %v", err)
+			}
+			if cfg.UseGHAuth != test.want {
+				t.Fatalf("UseGHAuth = %v, want %v", cfg.UseGHAuth, test.want)
+			}
+		})
 	}
 }
 
@@ -681,7 +540,7 @@ func setupTransactionConfig(t *testing.T) (string, string) {
 	binDir := t.TempDir()
 	t.Setenv("BIN_CONFIG", configPath)
 	t.Setenv("BIN_EXE_DIR", binDir)
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("CheckAndLoad: %v", err)
 	}
 	return configPath, binDir
@@ -701,14 +560,12 @@ func TestCommitBinaryTransactionReloadsAndMergesCurrentConfig(t *testing.T) {
 
 	intended := &Binary{Path: filepath.Join(binDir, "new"), Version: "2.0.0"}
 	if err := CommitBinaryTransaction(BinaryTransaction{
-		ID: "transaction-new", Intended: intended,
-		Publish: func(previous *Binary) error {
-			if previous != nil {
-				t.Fatalf("publish previous = %#v, want nil", previous)
-			}
-			return nil
-		},
-		Rollback: func(*Binary) error { return nil },
+		Cleanup:                 func() error { return nil },
+		DestinationPath:         intended.Path,
+		ReserveRollbackArtifact: reserveRollback(intended.Path, "transaction-new"),
+		ID:                      "transaction-new", Intended: intended,
+		Publish:  func() error { return nil },
+		Rollback: func() error { return nil },
 	}); err != nil {
 		t.Fatalf("CommitBinaryTransaction: %v", err)
 	}
@@ -739,9 +596,12 @@ func TestCommitBinaryTransactionKeepsConcurrentDifferentBinaries(t *testing.T) {
 		go func(path string) {
 			defer group.Done()
 			errs <- CommitBinaryTransaction(BinaryTransaction{
-				ID: filepath.Base(path), Intended: &Binary{Path: path, Version: "1.0.0"},
-				Publish:  func(*Binary) error { return nil },
-				Rollback: func(*Binary) error { return nil },
+				Cleanup:                 func() error { return nil },
+				DestinationPath:         path,
+				ReserveRollbackArtifact: reserveRollback(path, filepath.Base(path)),
+				ID:                      filepath.Base(path), Intended: &Binary{Path: path, Version: "1.0.0"},
+				Publish:  func() error { return nil },
+				Rollback: func() error { return nil },
 			})
 		}(path)
 	}
@@ -768,13 +628,16 @@ func TestCommitBinaryTransactionSerializesSameBinaryPublication(t *testing.T) {
 	for _, version := range []string{"1.0.0", "2.0.0"} {
 		go func(version string) {
 			errs <- CommitBinaryTransaction(BinaryTransaction{
-				ID: version, Intended: &Binary{Path: path, Version: version},
-				Publish: func(*Binary) error {
+				Cleanup:                 func() error { return nil },
+				DestinationPath:         path,
+				ReserveRollbackArtifact: reserveRollback(path, version),
+				ID:                      version, Intended: &Binary{Path: path, Version: version},
+				Publish: func() error {
 					entered <- struct{}{}
 					<-release
 					return nil
 				},
-				Rollback: func(*Binary) error { return nil },
+				Rollback: func() error { return nil },
 			})
 		}(version)
 	}
@@ -800,7 +663,7 @@ func TestCommitBinaryTransactionConfigFailureRestoresPublishedExecutableAndRecor
 		t.Fatal(err)
 	}
 	previous := &Binary{Path: path, Version: "1.0.0", Hash: "old-hash"}
-	if err := UpsertBinary(previous); err != nil {
+	if err := UpsertBinaries(previous); err != nil {
 		t.Fatal(err)
 	}
 	backup := path + ".rollback"
@@ -809,14 +672,17 @@ func TestCommitBinaryTransactionConfigFailureRestoresPublishedExecutableAndRecor
 	t.Cleanup(func() { writeConfig = originalWrite })
 
 	err := CommitBinaryTransaction(BinaryTransaction{
-		ID: "restore-old", Intended: &Binary{Path: path, Version: "2.0.0", Hash: "new-hash"},
-		Publish: func(*Binary) error {
+		Cleanup:                 func() error { return nil },
+		DestinationPath:         path,
+		ReserveRollbackArtifact: reserveRollback(path, "restore-old"),
+		ID:                      "restore-old", Intended: &Binary{Path: path, Version: "2.0.0", Hash: "new-hash"},
+		Publish: func() error {
 			if err := os.Rename(path, backup); err != nil {
 				return err
 			}
 			return os.WriteFile(path, []byte("new"), 0o755)
 		},
-		Rollback: func(*Binary) error {
+		Rollback: func() error {
 			if err := os.Remove(path); err != nil {
 				return err
 			}
@@ -852,10 +718,11 @@ func TestUnresolvedBinaryTransactionBlocksSameKeyAndPersists(t *testing.T) {
 	t.Cleanup(func() { writeConfig = originalWrite })
 
 	err := CommitBinaryTransaction(BinaryTransaction{
-		ID: "owner-a", Intended: &Binary{Path: path, Version: "2.0.0"},
-		Publish:          func(*Binary) error { return nil },
-		Rollback:         func(*Binary) error { return errors.New("rollback failed") },
-		RollbackArtifact: func() string { return filepath.Join(binDir, "tool.rollback-owner-a") },
+		Cleanup: func() error { return nil },
+		ID:      "owner-a", Intended: &Binary{Path: path, Version: "2.0.0"}, DestinationPath: path,
+		ReserveRollbackArtifact: func() (string, error) { return filepath.Join(binDir, "tool.rollback-owner-a"), nil },
+		Publish:                 func() error { return nil },
+		Rollback:                func() error { return errors.New("rollback failed") },
 	})
 	if !errors.Is(err, writeErr) {
 		t.Fatalf("transaction error = %v, want config write failure", err)
@@ -866,9 +733,12 @@ func TestUnresolvedBinaryTransactionBlocksSameKeyAndPersists(t *testing.T) {
 
 	called := false
 	err = CommitBinaryTransaction(BinaryTransaction{
-		ID: "owner-b", Intended: &Binary{Path: path, Version: "3.0.0"},
-		Publish:  func(*Binary) error { called = true; return nil },
-		Rollback: func(*Binary) error { return nil },
+		Cleanup:                 func() error { return nil },
+		DestinationPath:         path,
+		ReserveRollbackArtifact: reserveRollback(path, "owner-b"),
+		ID:                      "owner-b", Intended: &Binary{Path: path, Version: "3.0.0"},
+		Publish:  func() error { called = true; return nil },
+		Rollback: func() error { return nil },
 	})
 	if !errors.Is(err, ErrBinaryRecoveryRequired) || called {
 		t.Fatalf("same-key transaction error=%v publish-called=%t", err, called)
@@ -886,7 +756,7 @@ func TestUnresolvedBinaryTransactionBlocksSameKeyAndPersists(t *testing.T) {
 		t.Fatalf("persisted unresolved state = %#v", state)
 	}
 	cfg = config{}
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatalf("CheckAndLoad must leave reconciliation available: %v", err)
 	}
 	if _, err := GetBinary(path); !errors.Is(err, ErrBinaryRecoveryRequired) {
@@ -918,18 +788,18 @@ func TestRecoverBinaryTransactionUsesOwnedHashEvidence(t *testing.T) {
 	if err := writeConfig(configPath, loaded); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeTransactionJournal(configPath, path, loaded.UnresolvedTransactions[path], transactionJournalIntent); err != nil {
+	if err := writeTransactionJournal(configPath, path, loaded.UnresolvedTransactions[path]); err != nil {
 		t.Fatal(err)
 	}
 	cfg = config{}
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := RecoverBinaryTransaction(path); err != nil {
 		t.Fatal(err)
 	}
 	cfg = config{}
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := GetBinary(path); err != nil || got == nil || got.Version != intended.Version {
@@ -958,7 +828,7 @@ func TestRecoverBinaryTransactionRestoresPreviousOrRemovesUnpublishedNewInstall(
 			t.Fatal(err)
 		}
 		cfg = config{}
-		if err := CheckAndLoad(); err != nil {
+		if err := CheckAndLoad(nil); err != nil {
 			t.Fatal(err)
 		}
 		if got, err := GetBinary(path); err != nil || got == nil || got.Version != previous.Version {
@@ -978,7 +848,7 @@ func TestRecoverBinaryTransactionRestoresPreviousOrRemovesUnpublishedNewInstall(
 			t.Fatal(err)
 		}
 		cfg = config{}
-		if err := CheckAndLoad(); err != nil {
+		if err := CheckAndLoad(nil); err != nil {
 			t.Fatal(err)
 		}
 		if got, err := GetBinary(path); err != nil || got != nil {
@@ -999,11 +869,11 @@ func seedRecoveryTransaction(t *testing.T, configPath, binDir, path string, unre
 	if err := writeConfig(configPath, loaded); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeTransactionJournal(configPath, path, unresolved, transactionJournalIntent); err != nil {
+	if err := writeTransactionJournal(configPath, path, unresolved); err != nil {
 		t.Fatal(err)
 	}
 	cfg = config{}
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1017,7 +887,7 @@ func TestCommitBinaryTransactionCleanupFailureKeepsRecoveryState(t *testing.T) {
 	err := CommitBinaryTransaction(BinaryTransaction{
 		ID: transactionID, Intended: intended, DestinationPath: path,
 		ReserveRollbackArtifact: func() (string, error) { return backup, nil },
-		Publish: func(*Binary) error {
+		Publish: func() error {
 			if _, err := os.Stat(transactionJournalPath(configPath, transactionID)); err != nil {
 				t.Fatalf("publish started without durable intent journal: %v", err)
 			}
@@ -1031,7 +901,7 @@ func TestCommitBinaryTransactionCleanupFailureKeepsRecoveryState(t *testing.T) {
 			}
 			return nil
 		},
-		Rollback: func(*Binary) error { return nil },
+		Rollback: func() error { return nil },
 		Cleanup:  func() error { return errors.New("backup cleanup failed") },
 	})
 	if err == nil || !strings.Contains(err.Error(), "backup cleanup failed") {
@@ -1041,7 +911,7 @@ func TestCommitBinaryTransactionCleanupFailureKeepsRecoveryState(t *testing.T) {
 		t.Fatalf("cleanup failure unexpectedly removed journal: %v", err)
 	}
 	cfg = config{}
-	if err := CheckAndLoad(); err != nil {
+	if err := CheckAndLoad(nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := GetBinary(path); !errors.Is(err, ErrBinaryRecoveryRequired) {
@@ -1052,12 +922,300 @@ func TestCommitBinaryTransactionCleanupFailureKeepsRecoveryState(t *testing.T) {
 func TestCommitBinaryTransactionRejectsUnsafeJournalOwner(t *testing.T) {
 	_, binDir := setupTransactionConfig(t)
 	err := CommitBinaryTransaction(BinaryTransaction{
-		ID:       "../outside",
-		Intended: &Binary{Path: filepath.Join(binDir, "tool")},
-		Publish:  func(*Binary) error { return nil },
-		Rollback: func(*Binary) error { return nil },
+		Cleanup:                 func() error { return nil },
+		DestinationPath:         filepath.Join(binDir, "tool"),
+		ReserveRollbackArtifact: reserveRollback(filepath.Join(binDir, "tool"), "outside"),
+		ID:                      "../outside",
+		Intended:                &Binary{Path: filepath.Join(binDir, "tool")},
+		Publish:                 func() error { return nil },
+		Rollback:                func() error { return nil },
 	})
 	if err == nil || !strings.Contains(err.Error(), "invalid binary transaction owner") {
 		t.Fatalf("transaction error = %v, want unsafe owner rejection", err)
 	}
+}
+
+func TestUseGHAuthFalseSurvivesWriteAndReload(t *testing.T) {
+	t.Cleanup(func() { cfg = config{} })
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("BIN_CONFIG", configPath)
+	t.Setenv("BIN_EXE_DIR", t.TempDir())
+	if err := CheckAndLoad(nil); err != nil {
+		t.Fatalf("CheckAndLoad: %v", err)
+	}
+
+	if err := Set("use_gh_for_github_token", "false"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	// An unrelated write must not turn the stored false back into the default.
+	if err := UpsertBinaries(&Binary{Path: filepath.Join(t.TempDir(), "tool")}); err != nil {
+		t.Fatalf("UpsertBinaries: %v", err)
+	}
+
+	cfg = config{}
+	if err := CheckAndLoad(nil); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if cfg.UseGHAuth {
+		t.Fatal("use_gh_for_github_token=false was lost on reload")
+	}
+}
+
+func TestSetRejectsUnknownKeyAndBadBoolean(t *testing.T) {
+	t.Cleanup(func() { cfg = config{} })
+	t.Setenv("BIN_CONFIG", filepath.Join(t.TempDir(), "config.json"))
+
+	if err := Set("nope", "x"); !errors.Is(err, ErrInvalidConfigKey) {
+		t.Fatalf("unknown key error = %v, want ErrInvalidConfigKey", err)
+	}
+	if err := Set("use_gh_for_github_token", "maybe"); err == nil || errors.Is(err, ErrInvalidConfigKey) {
+		t.Fatalf("bad boolean error = %v, want a value error", err)
+	}
+	if got := ValidKeys(); !slices.Equal(got, []string{"default_path", "use_gh_for_github_token"}) {
+		t.Fatalf("ValidKeys = %v", got)
+	}
+}
+
+func TestCheckAndLoadTreatsWhitespaceOnlyFileAsEmpty(t *testing.T) {
+	t.Cleanup(func() { cfg = config{} })
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("BIN_CONFIG", configPath)
+	t.Setenv("BIN_EXE_DIR", t.TempDir())
+	if err := os.WriteFile(configPath, []byte(" \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := CheckAndLoad(nil); err != nil {
+		t.Fatalf("CheckAndLoad: %v", err)
+	}
+	if cfg.Bins == nil || !cfg.UseGHAuth {
+		t.Fatalf("whitespace-only config did not load as empty defaults: %#v", cfg)
+	}
+}
+
+func TestWriteThroughSymlinkedConfigKeepsLinkAndMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privileges on Windows")
+	}
+	t.Cleanup(func() { cfg = config{} })
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dotfiles-config.json")
+	link := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(target, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BIN_CONFIG", link)
+
+	if err := Set("default_path", dir); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+
+	info, err := os.Lstat(link)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("config.json is no longer a symlink: %v, err=%v", info, err)
+	}
+	assertConfigFileMode(t, target)
+	raw, err := os.ReadFile(target)
+	if err != nil || !strings.Contains(string(raw), dir) {
+		t.Fatalf("symlink target not updated: %q err=%v", raw, err)
+	}
+}
+
+func TestBinaryEqualIgnoresMachineLocalCompletionFields(t *testing.T) {
+	shell := "bash"
+	variant := "static"
+	base := &Binary{Path: "/bin/tool", Version: "1.0.0", SelectionIntent: &SelectionDescriptor{Variant: &variant, Target: &SelectionTarget{OS: "linux"}}, DownloadIntegrity: &IntegrityRecord{Result: "verified"}}
+
+	local := CloneBinary(base)
+	local.CompletionShell = &shell
+	local.CompletionOwnership = map[string]*CompletionOwnershipRecord{"bash": {Path: "/c", SHA256: "x"}}
+	if !base.Equal(local) || !local.Equal(base) {
+		t.Fatal("completion settings made equal records differ")
+	}
+	if !(*Binary)(nil).Equal(nil) || base.Equal(nil) {
+		t.Fatal("nil records must equal only nil")
+	}
+
+	other := CloneBinary(base)
+	otherVariant := "gnu"
+	other.SelectionIntent.Variant = &otherVariant
+	if base.Equal(other) {
+		t.Fatal("a nested selection difference was ignored")
+	}
+	other = CloneBinary(base)
+	other.DownloadIntegrity.Result = "failed"
+	if base.Equal(other) {
+		t.Fatal("a nested integrity difference was ignored")
+	}
+}
+
+func TestCloneBinaryDoesNotShareNestedValues(t *testing.T) {
+	newOriginal := func() *Binary {
+		shell := "zsh"
+		variant := "static"
+		return &Binary{
+			Path: "/bin/tool", MinAgeDays: 3, CompletionShell: &shell,
+			SelectionIntent:     &SelectionDescriptor{Variant: &variant, Target: &SelectionTarget{OS: "linux"}},
+			InstalledIntegrity:  &IntegrityRecord{Result: "verified"},
+			CompletionOwnership: map[string]*CompletionOwnershipRecord{"zsh": {Path: "/c"}},
+		}
+	}
+	original := newOriginal()
+	clone := CloneBinary(original)
+	if clone.MinAgeDays != 3 {
+		t.Fatalf("scalar field not copied: %#v", clone)
+	}
+
+	*clone.CompletionShell = "bash"
+	*clone.SelectionIntent.Variant = "gnu"
+	clone.SelectionIntent.Target.OS = "darwin"
+	clone.InstalledIntegrity.Result = "failed"
+	clone.CompletionOwnership["zsh"].Path = "/other"
+	if !reflect.DeepEqual(original, newOriginal()) {
+		t.Fatalf("mutating the clone changed the original: %#v", original)
+	}
+}
+
+func TestPickDefaultPathOffersWritablePathDirsInOrderAndValidatesChoice(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the unavailable ~/.local/bin setup is Unix-specific")
+	}
+
+	home := t.TempDir()
+	// A file where ~/.local should be keeps the preferred directory unavailable.
+	if err := os.WriteFile(filepath.Join(home, ".local"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("BIN_EXE_DIR", "")
+
+	first, second := t.TempDir(), t.TempDir()
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", strings.Join([]string{first, notDir, filepath.Join(first, "missing"), second, first}, string(filepath.ListSeparator)))
+
+	var offered []string
+	got, err := pickDefaultPath(func(candidates []string) (string, error) {
+		offered = candidates
+		return candidates[1], nil
+	})
+	if err != nil {
+		t.Fatalf("pickDefaultPath: %v", err)
+	}
+	if want := []string{first, second}; !slices.Equal(offered, want) {
+		t.Fatalf("offered candidates = %v, want %v", offered, want)
+	}
+	if got != second {
+		t.Fatalf("picked %q, want %q", got, second)
+	}
+
+	if _, err := pickDefaultPath(func([]string) (string, error) { return notDir, nil }); err == nil {
+		t.Fatal("a chosen path that is not a directory was accepted")
+	}
+	chooseErr := errors.New("aborted")
+	if _, err := pickDefaultPath(func([]string) (string, error) { return "", chooseErr }); !errors.Is(err, chooseErr) {
+		t.Fatalf("chooser error = %v, want it returned", err)
+	}
+}
+
+func TestCheckDirExistsAndWritableRejectsFile(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDirExistsAndWritable(file); err == nil {
+		t.Fatal("a regular file was accepted as a download directory")
+	}
+}
+
+func TestRecoverBinaryTransactionIgnoresLocalCompletionChanges(t *testing.T) {
+	configPath, binDir := setupTransactionConfig(t)
+	path := filepath.Join(binDir, "tool")
+	if err := os.WriteFile(path, []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newHash, _, err := transactionFileHash(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intended := &Binary{Path: path, Version: "2.0.0", Hash: newHash}
+	shell := "bash"
+	current := CloneBinary(intended)
+	current.CompletionShell = &shell
+	seedRecoveryTransaction(t, configPath, binDir, path, &UnresolvedBinaryTransaction{ID: "owner", DestinationPath: path, Intended: intended}, current)
+
+	if err := RecoverBinaryTransaction(path); err != nil {
+		t.Fatalf("recovery rejected a record that only gained a local completion shell: %v", err)
+	}
+}
+
+func TestTransactionJournalLifecycle(t *testing.T) {
+	configPath, binDir := setupTransactionConfig(t)
+	path := filepath.Join(binDir, "tool")
+	journalPath := transactionJournalPath(configPath, "owner")
+
+	err := CommitBinaryTransaction(BinaryTransaction{
+		Cleanup:                 func() error { return nil },
+		DestinationPath:         path,
+		ReserveRollbackArtifact: reserveRollback(path, "owner"),
+		ID:                      "owner", Intended: &Binary{Path: path, Version: "1.0.0"},
+		Publish:  func() error { return nil },
+		Rollback: func() error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("CommitBinaryTransaction: %v", err)
+	}
+	if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
+		t.Fatalf("journal remains after a confirmed commit: %v", err)
+	}
+
+	publishErr := errors.New("publish failed")
+	err = CommitBinaryTransaction(BinaryTransaction{
+		Cleanup:                 func() error { return nil },
+		DestinationPath:         path,
+		ReserveRollbackArtifact: reserveRollback(path, "owner"),
+		ID:                      "owner", Intended: &Binary{Path: path, Version: "2.0.0"},
+		Publish:  func() error { return publishErr },
+		Rollback: func() error { return nil },
+	})
+	if !errors.Is(err, publishErr) {
+		t.Fatalf("error = %v, want publish failure", err)
+	}
+	if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
+		t.Fatalf("journal remains after a confirmed rollback: %v", err)
+	}
+	if got, err := GetBinary(path); err != nil || got == nil || got.Version != "1.0.0" {
+		t.Fatalf("record after confirmed rollback = %#v, err=%v", got, err)
+	}
+}
+
+func TestLoadReadsJournalsWrittenWithState(t *testing.T) {
+	configPath, binDir := setupTransactionConfig(t)
+	path := filepath.Join(binDir, "tool")
+	legacy := fmt.Sprintf(`{"path":%q,"state":"committed","unresolved":{"id":"legacy","destination_path":%q,"intended":{"path":%q}}}`, path, path, path)
+	if err := os.WriteFile(transactionJournalPath(configPath, "legacy"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg = config{}
+	if err := CheckAndLoad(nil); err != nil {
+		t.Fatalf("CheckAndLoad: %v", err)
+	}
+	if _, err := GetBinary(path); !errors.Is(err, ErrBinaryRecoveryRequired) {
+		t.Fatalf("legacy journal not loaded as unresolved: %v", err)
+	}
+}
+
+// reserveRollback names a rollback artifact the way the installer's backup
+// helper does: the destination plus ".rollback-" and a unique suffix.
+func reserveRollback(path, id string) func() (string, error) {
+	return func() (string, error) { return path + ".rollback-" + id, nil }
 }

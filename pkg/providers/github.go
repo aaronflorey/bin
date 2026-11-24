@@ -1,13 +1,14 @@
 package providers
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,11 +37,10 @@ type githubReleaseCacheEntry struct {
 	err      error
 }
 
-// ponytail: process-lifetime cache; add eviction only if bin gains a long-running mode.
+// Releases are cached for the life of the process.
 var githubReleaseCache = &sync.Map{}
 
 type gitHub struct {
-	url             *url.URL
 	client          *github.Client
 	owner           string
 	repo            string
@@ -49,126 +49,42 @@ type gitHub struct {
 	authFingerprint [sha256.Size]byte
 }
 
-func (g *gitHub) Fetch(opts *FetchOpts) (*File, error) {
-	var release *github.RepositoryRelease
-
-	// If we have a tag, let's fetch from there
-	var err error
-	if len(g.tag) > 0 || len(opts.Version) > 0 {
-		if len(opts.Version) > 0 {
-			// this is used by for the `ensure` command
-			g.tag = opts.Version
-		}
-		log.Infof("Getting %s release for %s/%s", g.tag, g.owner, g.repo)
-		release, err = g.releaseByTag(g.tag)
-	} else if opts.ReleaseTagPrefix != "" {
-		log.Infof("Getting latest %q release for %s/%s", opts.ReleaseTagPrefix, g.owner, g.repo)
-		release, err = g.releaseByPrefix(opts.ReleaseTagPrefix)
-	} else {
-		log.Infof("Getting latest release for %s/%s", g.owner, g.repo)
-		release, err = g.latestRelease()
+func (g *gitHub) releaseLane() releaseLane[*github.RepositoryRelease] {
+	return releaseLane[*github.RepositoryRelease]{
+		repo:   g.owner + "/" + g.repo,
+		tagOf:  (*github.RepositoryRelease).GetTagName,
+		byTag:  g.releaseByTag,
+		latest: g.latestRelease,
+		list:   g.releases,
+		// A release listing already identifies the newest release of each lane.
+		cachedLane: g.cachedPrefixRelease,
 	}
+}
 
+func (g *gitHub) Fetch(opts *FetchOpts) (*File, error) {
+	release, err := g.releaseLane().release(cmp.Or(opts.Version, g.tag), opts.ReleaseTagPrefix)
 	if err != nil {
 		return nil, err
 	}
 	log.Debugf("Loaded GitHub release %q for %s/%s with %d assets", release.GetTagName(), g.owner, g.repo, len(release.Assets))
 
-	candidates := []*assets.Asset{}
-	checksumAssets := []checksumAsset{}
+	candidates := make([]*assets.Asset, 0, len(release.Assets))
 	for _, a := range release.Assets {
-		name := a.GetName()
-		url := a.GetURL()
-		candidates = append(candidates, &assets.Asset{Name: name, URL: url})
-		checksumAssets = append(checksumAssets, checksumAsset{Name: name, URL: url})
+		candidates = append(candidates, &assets.Asset{Name: a.GetName(), URL: a.GetURL()})
 	}
-	f := assets.NewFilter(&assets.FilterOpts{
-		SkipScoring:              opts.All,
-		PackagePath:              opts.PackagePath,
-		SkipPathCheck:            opts.SkipPatchCheck,
-		PackageName:              opts.PackageName,
-		SystemPackage:            opts.SystemPackage,
-		PackageType:              opts.PackageType,
-		NonInteractive:           opts.NonInteractive,
-		SelectionIntent:          opts.SelectionIntent,
-		BundledCompletionShell:   opts.BundledCompletionShell,
-		BundledCompletionCommand: opts.BundledCompletionCommand,
+
+	return fetchReleaseAsset(opts, releaseFetch{
+		provider:    "GitHub",
+		repo:        g.owner + "/" + g.repo,
+		name:        g.repo,
+		version:     release.GetTagName(),
+		publishedAt: release.PublishedAt.GetTime(),
+		candidates:  candidates,
+		headers:     tokenAuthHeaders(g.token),
+		advertisedDigest: func(assetName string) checksumBindingResult {
+			return githubDigestBinding(githubReleaseAsset(release.Assets, assetName))
+		},
 	})
-
-	autoSelect := f.ParseAutoSelection(opts.AutoSelect)
-	log.Debugf("Filtering %d GitHub assets for %s/%s (autoSelect=%q)", len(candidates), g.owner, g.repo, autoSelect)
-	gf, err := f.FilterAssets(g.repo, candidates, autoSelect)
-	if err != nil {
-		log.WithError(err).Debugf("GitHub asset filtering failed for %s/%s", g.owner, g.repo)
-		return nil, err
-	}
-	log.Debugf("Selected GitHub asset %q from %s/%s", gf.Name, g.owner, g.repo)
-
-	gf.ExtraHeaders = map[string]string{"Accept": "application/octet-stream"}
-	if g.token != "" {
-		gf.ExtraHeaders["Authorization"] = fmt.Sprintf("token %s", g.token)
-	}
-
-	checksum := githubDigestBinding(githubReleaseAsset(release.Assets, gf.Name))
-	if checksum.Expected == nil && checksum.Failure == nil {
-		checksum = checksumBindingForAsset(gf.Name, checksumAssets, gf.ExtraHeaders)
-	}
-	if checksum.Failure != nil {
-		log.WithError(checksum.Failure.Err).Debugf("GitHub checksum lookup failed for %s/%s asset %q", g.owner, g.repo, gf.Name)
-		return nil, checksum.Failure.Err
-	}
-	expectedChecksum := checksum.Expected
-
-	verifyArchiveChecksum := expectedChecksum != nil && expectedChecksum.Scope == checksumScopeArchive
-	expectedSHA := ""
-	if expectedChecksum != nil {
-		expectedSHA = expectedChecksum.Hash
-	}
-
-	outFile, err := f.ProcessURL(gf, expectedSHA, verifyArchiveChecksum)
-	if err != nil {
-		err = checksumVerificationError(err)
-		log.WithError(err).Debugf("GitHub asset processing failed for %s/%s asset %q", g.owner, g.repo, gf.Name)
-		return nil, err
-	}
-
-	downloadIntegrity, installedIntegrity, finalExpectedSHA, err := processedIntegrity(expectedChecksum, outFile.DownloadSHA256, outFile.InstalledSHA256, outFile.UnchangedBytes)
-	if err != nil {
-		_ = closeFileData(outFile.Source)
-		err = checksumVerificationError(err)
-		log.WithError(err).Debugf("GitHub installed-byte verification failed for %s/%s asset %q", g.owner, g.repo, gf.Name)
-		return nil, err
-	}
-
-	version := release.GetTagName()
-
-	file := &File{
-		Data:                  outFile.Source,
-		Name:                  outFile.Name,
-		Version:               version,
-		ReleaseTagPrefix:      fetchedReleaseTagPrefix(version, opts.ReleaseTagPrefix),
-		ExpectedSHA:           finalExpectedSHA,
-		PackagePath:           outFile.PackagePath,
-		SourceAsset:           gf.Name,
-		PublishedAt:           githubPublishedAt(release),
-		DownloadIntegrity:     downloadIntegrity,
-		InstalledIntegrity:    installedIntegrity,
-		ProcessingUnchanged:   outFile.UnchangedBytes,
-		SelectionIntent:       f.SelectionIntent(),
-		Evidence:              f.Evidence(),
-		BundledCompletion:     outFile.BundledCompletion,
-		BundledCompletionName: outFile.BundledCompletionName,
-	}
-
-	return file, nil
-}
-
-func closeFileData(data io.Reader) error {
-	closer, ok := data.(io.Closer)
-	if !ok {
-		return nil
-	}
-	return closer.Close()
 }
 
 // githubDigestBinding accepts GitHub's release-asset sha256:<hex> digest. An
@@ -190,20 +106,17 @@ func githubDigestBinding(asset *github.ReleaseAsset) checksumBindingResult {
 		return failedBinding(checksumParsingFailure, fmt.Errorf("GitHub asset %q has malformed SHA-256 digest", asset.GetName()))
 	}
 
-	return checksumBindingResult{Expected: &expectedChecksum{Hash: strings.ToLower(hash), Scope: checksumScopeArchive, Source: "GitHub release asset digest"}}
+	return checksumBindingResult{Expected: &expectedChecksum{Hash: strings.ToLower(hash), Source: "GitHub release asset digest"}}
 }
 
-func githubReleaseAsset(assets []*github.ReleaseAsset, name string) *github.ReleaseAsset {
-	for _, asset := range assets {
-		if asset.GetName() == name {
-			return asset
-		}
+func githubReleaseAsset(releaseAssets []*github.ReleaseAsset, name string) *github.ReleaseAsset {
+	i := slices.IndexFunc(releaseAssets, func(asset *github.ReleaseAsset) bool { return asset.GetName() == name })
+	if i < 0 {
+		return nil
 	}
-	return nil
+	return releaseAssets[i]
 }
 
-// GetLatestVersion checks the latest repo release and
-// returns the corresponding name and url to fetch the version
 func (g *gitHub) GetLatestVersion() (*ReleaseInfo, error) {
 	log.Debugf("Getting latest release for %s/%s", g.owner, g.repo)
 	release, err := g.latestRelease()
@@ -215,36 +128,15 @@ func (g *gitHub) GetLatestVersion() (*ReleaseInfo, error) {
 }
 
 func (g *gitHub) ListReleases(limit int) ([]*ReleaseInfo, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-
 	releases, err := g.releases(limit)
 	if err != nil {
 		return nil, err
 	}
-
-	history := make([]*ReleaseInfo, 0, len(releases))
-	for _, release := range releases {
-		history = append(history, githubReleaseInfo(release))
-	}
-
-	return history, nil
+	return releaseInfos(releases, githubReleaseInfo), nil
 }
 
 func (g *gitHub) GetID() string {
-	return "github"
-}
-
-func (g *gitHub) Cleanup(_ *CleanupOpts) error {
-	return nil
-}
-
-func githubPublishedAt(release *github.RepositoryRelease) *time.Time {
-	if release == nil || release.PublishedAt == nil {
-		return nil
-	}
-	return PtrTime(release.PublishedAt.Time)
+	return idGitHub
 }
 
 func githubReleaseInfo(release *github.RepositoryRelease) *ReleaseInfo {
@@ -256,8 +148,7 @@ func githubReleaseInfo(release *github.RepositoryRelease) *ReleaseInfo {
 		Version:     release.GetTagName(),
 		URL:         release.GetHTMLURL(),
 		Assets:      githubReleaseAssets(release),
-		PublishedAt: githubPublishedAt(release),
-		Body:        release.GetBody(),
+		PublishedAt: release.PublishedAt.GetTime(),
 	}
 }
 
@@ -265,17 +156,7 @@ func githubReleaseAssets(release *github.RepositoryRelease) []string {
 	if release == nil {
 		return nil
 	}
-	assets := make([]string, 0, len(release.Assets))
-	for _, asset := range release.Assets {
-		if asset == nil {
-			continue
-		}
-		name := strings.TrimSpace(asset.GetName())
-		if name != "" {
-			assets = append(assets, name)
-		}
-	}
-	return assets
+	return releaseAssetNames(release.Assets, (*github.ReleaseAsset).GetName)
 }
 
 func (g *gitHub) latestRelease() (*github.RepositoryRelease, error) {
@@ -294,25 +175,6 @@ func (g *gitHub) releaseByTag(tag string) (*github.RepositoryRelease, error) {
 	})
 }
 
-func (g *gitHub) releaseByPrefix(prefix string) (*github.RepositoryRelease, error) {
-	key := g.releaseCacheKey("prefix:" + strings.TrimSpace(prefix))
-	if release, ok := cachedGitHubRelease(key); ok {
-		return release, nil
-	}
-
-	releases, err := g.releases(100)
-	if err != nil {
-		return nil, err
-	}
-	for _, release := range releases {
-		if release != nil && MatchesReleaseTagPrefix(release.GetTagName(), prefix) {
-			return release, nil
-		}
-	}
-
-	return nil, fmt.Errorf("repository %s/%s does not have a release with prefix %q", g.owner, g.repo, prefix)
-}
-
 func (g *gitHub) releases(limit int) ([]*github.RepositoryRelease, error) {
 	key := g.releaseCacheKey(fmt.Sprintf("list:%d", limit))
 	return loadCachedGitHubReleases(key, func() ([]*github.RepositoryRelease, error) {
@@ -327,19 +189,12 @@ func (g *gitHub) releases(limit int) ([]*github.RepositoryRelease, error) {
 
 		seenPrefixes := map[string]struct{}{}
 		for _, release := range releases {
-			if release == nil {
-				continue
-			}
 			g.rememberRelease("tag:"+release.GetTagName(), release)
-			prefix := ReleaseTagPrefix(release.GetTagName())
-			if prefix == "" {
-				prefix = BareReleaseTagPrefix
+			prefix := ReleaseLanePrefix(ReleaseTagPrefix(release.GetTagName()))
+			if _, seen := seenPrefixes[prefix]; !seen {
+				seenPrefixes[prefix] = struct{}{}
+				g.rememberRelease("prefix:"+prefix, release)
 			}
-			if _, seen := seenPrefixes[prefix]; seen {
-				continue
-			}
-			seenPrefixes[prefix] = struct{}{}
-			g.rememberRelease("prefix:"+prefix, release)
 		}
 
 		return releases, nil
@@ -362,9 +217,6 @@ func (g *gitHub) cachedRelease(selector, operation string, load func() (*github.
 	})
 	if err != nil {
 		return nil, err
-	}
-	if len(releases) == 0 {
-		return nil, fmt.Errorf("GitHub %s returned no release for %s/%s", operation, g.owner, g.repo)
 	}
 	return releases[0], nil
 }
@@ -394,21 +246,8 @@ func (g *gitHub) releaseCacheKey(selector string) githubReleaseCacheKey {
 	}
 }
 
-func loadCachedGitHubReleases(key githubReleaseCacheKey, load func() ([]*github.RepositoryRelease, error)) ([]*github.RepositoryRelease, error) {
-	cache := githubReleaseCache
-	value, _ := cache.LoadOrStore(key, &githubReleaseCacheEntry{})
-	entry := value.(*githubReleaseCacheEntry)
-	entry.once.Do(func() {
-		entry.releases, entry.err = load()
-		if entry.err != nil {
-			cache.Delete(key)
-		}
-	})
-	return entry.releases, entry.err
-}
-
-func cachedGitHubRelease(key githubReleaseCacheKey) (*github.RepositoryRelease, bool) {
-	value, ok := githubReleaseCache.Load(key)
+func (g *gitHub) cachedPrefixRelease(prefix string) (*github.RepositoryRelease, bool) {
+	value, ok := githubReleaseCache.Load(g.releaseCacheKey("prefix:" + strings.TrimSpace(prefix)))
 	if !ok {
 		return nil, false
 	}
@@ -417,6 +256,18 @@ func cachedGitHubRelease(key githubReleaseCacheKey) (*github.RepositoryRelease, 
 		return nil, false
 	}
 	return entry.releases[0], true
+}
+
+func loadCachedGitHubReleases(key githubReleaseCacheKey, load func() ([]*github.RepositoryRelease, error)) ([]*github.RepositoryRelease, error) {
+	value, _ := githubReleaseCache.LoadOrStore(key, &githubReleaseCacheEntry{})
+	entry := value.(*githubReleaseCacheEntry)
+	entry.once.Do(func() {
+		entry.releases, entry.err = load()
+		if entry.err != nil {
+			githubReleaseCache.Delete(key)
+		}
+	})
+	return entry.releases, entry.err
 }
 
 func newGitHubClient() (*github.Client, string, [sha256.Size]byte, error) {
@@ -431,7 +282,6 @@ func newGitHubClient() (*github.Client, string, [sha256.Size]byte, error) {
 		tokenSource = "GITHUB_AUTH_TOKEN"
 	}
 
-	// GHES client
 	gbu := os.Getenv("GHES_BASE_URL")
 	guu := os.Getenv("GHES_UPLOAD_URL")
 	gau := os.Getenv("GHES_AUTH_TOKEN")
@@ -475,7 +325,7 @@ func newGitHubClient() (*github.Client, string, [sha256.Size]byte, error) {
 
 	if ghesConfigured {
 		if client, err = github.NewClient(tc).WithEnterpriseURLs(gbu, guu); err != nil {
-			return nil, "", [sha256.Size]byte{}, fmt.Errorf("error initializing GHES client %v", err)
+			return nil, "", [sha256.Size]byte{}, fmt.Errorf("error initializing GHES client: %w", err)
 		}
 	} else {
 		client = github.NewClient(tc)
@@ -492,7 +342,7 @@ func newGitHubClient() (*github.Client, string, [sha256.Size]byte, error) {
 func newGitHub(u *url.URL) (Provider, error) {
 	segments := providerPathSegments(u)
 	if len(segments) < 2 {
-		return nil, fmt.Errorf("error parsing Github URL %s, can't find owner and repo", u.String())
+		return nil, fmt.Errorf("error parsing GitHub URL %s, can't find owner and repo", u.String())
 	}
 
 	tag := releaseTagFromSegments(segments)
@@ -502,7 +352,6 @@ func newGitHub(u *url.URL) (Provider, error) {
 	}
 
 	return &gitHub{
-		url:             u,
 		client:          client,
 		owner:           segments[0],
 		repo:            segments[1],
@@ -554,8 +403,6 @@ func (g *gitHub) logGitHubResponse(resp *github.Response, err error, operation s
 	}
 }
 
-// formatRateResetTime renders a rate-limit reset time as a local clock time,
-// or "unknown" if it is the zero value.
 func formatRateResetTime(t time.Time) string {
 	if t.IsZero() {
 		return "unknown"

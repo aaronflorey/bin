@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/hex"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -12,19 +13,17 @@ import (
 )
 
 func TestAuditForeignArchitectureAndSidecars(t *testing.T) {
-	original := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = original })
+	useHost(t, testLinuxAMD)
 	for _, foreign := range []string{"i686", "i586", "powerpc64", "powerpc64le", "riscv64gc", "mips64el", "loongarch64"} {
 		t.Run(foreign, func(t *testing.T) {
 			native := "dua-v2.45.0-x86_64-unknown-linux-musl.tar.gz"
 			other := "dua-v2.45.0-" + foreign + "-unknown-linux-gnu.tar.gz"
 			f := NewFilter(&FilterOpts{NonInteractive: true})
-			selected, err := f.FilterAssets("dua", []*Asset{{Name: other}, {Name: native}}, "")
+			selected, err := f.FilterAssets("dua", []*Asset{{Name: other}, {Name: native}})
 			if err != nil || selected.Name != native {
 				t.Fatalf("selection = %#v, %v", selected, err)
 			}
-			if _, err := f.FilterAssets("dua", []*Asset{{Name: other}}, other); !errors.Is(err, ErrIncompatibleReleaseTarget) {
+			if _, err := NewFilter(&FilterOpts{NonInteractive: true, AutoSelect: other}).FilterAssets("dua", []*Asset{{Name: other}}); !errors.Is(err, errIncompatibleReleaseTarget) {
 				t.Fatalf("explicit foreign selection = %v", err)
 			}
 		})
@@ -34,17 +33,17 @@ func TestAuditForeignArchitectureAndSidecars(t *testing.T) {
 			native := "age-v1.2.1-linux-amd64.tar.gz"
 			sidecar := native + suffix
 			f := NewFilter(&FilterOpts{NonInteractive: true})
-			selected, err := f.FilterAssets("age", []*Asset{{Name: sidecar}, {Name: native}}, "")
+			selected, err := f.FilterAssets("age", []*Asset{{Name: sidecar}, {Name: native}})
 			if err != nil || selected.Name != native {
 				t.Fatalf("selection = %#v, %v", selected, err)
 			}
-			if _, err := f.FilterAssets("age", []*Asset{{Name: sidecar}}, sidecar); err == nil {
+			if _, err := NewFilter(&FilterOpts{NonInteractive: true, AutoSelect: sidecar}).FilterAssets("age", []*Asset{{Name: sidecar}}); err == nil {
 				t.Fatal("explicit sidecar accepted")
 			}
 		})
 	}
 	f := NewFilter(&FilterOpts{NonInteractive: true})
-	selected, err := f.FilterAssets("neovim", []*Asset{{Name: "nvim.appimage"}, {Name: "nvim-linux64.tar.gz"}}, "")
+	selected, err := f.FilterAssets("neovim", []*Asset{{Name: "nvim.appimage"}, {Name: "nvim-linux64.tar.gz"}})
 	if err != nil || selected.Name != "nvim-linux64.tar.gz" {
 		t.Fatalf("linux64 selection = %#v, %v", selected, err)
 	}
@@ -80,9 +79,7 @@ func TestAuditVersionedMemberUpdates(t *testing.T) {
 }
 
 func TestAuditSelectedBuildVariantSurvivesUpdate(t *testing.T) {
-	original := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = original })
+	useHost(t, testLinuxAMD)
 	for _, tc := range []struct{ repo, selected, old, next, other string }{
 		{"opa", "opa_linux_amd64_static", "opa_linux_amd64_static", "opa_linux_amd64_static", "opa_linux_amd64"},
 		{"opa", "opa_linux_amd64", "opa_linux_amd64", "opa_linux_amd64", "opa_linux_amd64_static"},
@@ -90,8 +87,8 @@ func TestAuditSelectedBuildVariantSurvivesUpdate(t *testing.T) {
 		{"tool", "tool-v1.2.0-linux-amd64-static.tar.gz", "tool-v1.2.0-linux-amd64-static.tar.gz", "tool-v2.0.0-linux-amd64-static.tar.gz", "tool-v2.0.0-linux-amd64.tar.gz"},
 	} {
 		t.Run(tc.selected, func(t *testing.T) {
-			f := NewFilter(&FilterOpts{NonInteractive: true})
-			if _, err := f.FilterAssets(tc.repo, []*Asset{{Name: tc.old}}, tc.selected); err != nil {
+			f := NewFilter(&FilterOpts{NonInteractive: true, AutoSelect: tc.selected})
+			if _, err := f.FilterAssets(tc.repo, []*Asset{{Name: tc.old}}); err != nil {
 				t.Fatal(err)
 			}
 			for _, intent := range []*config.SelectionDescriptor{f.SelectionIntent(), StoredSelectionDescriptor(&config.Binary{SourceAsset: tc.old, SelectionIntent: &config.SelectionDescriptor{LogicalProduct: tc.repo}})} {
@@ -99,11 +96,11 @@ func TestAuditSelectedBuildVariantSurvivesUpdate(t *testing.T) {
 					t.Fatal("variant not recorded")
 				}
 				next := NewFilter(&FilterOpts{NonInteractive: true, SelectionIntent: intent})
-				selected, err := next.FilterAssets(tc.repo, []*Asset{{Name: tc.other}, {Name: tc.next}}, "")
+				selected, err := next.FilterAssets(tc.repo, []*Asset{{Name: tc.other}, {Name: tc.next}})
 				if err != nil || selected.Name != tc.next {
 					t.Fatalf("next selection = %#v, %v (intent %#v)", selected, err, intent)
 				}
-				if _, err := next.FilterAssets(tc.repo, []*Asset{{Name: tc.other}}, ""); !errors.Is(err, ErrUnavailablePersistedSelection) {
+				if _, err := next.FilterAssets(tc.repo, []*Asset{{Name: tc.other}}); !errors.Is(err, ErrUnavailablePersistedSelection) {
 					t.Fatalf("missing variant = %v", err)
 				}
 			}
@@ -112,18 +109,16 @@ func TestAuditSelectedBuildVariantSurvivesUpdate(t *testing.T) {
 }
 
 func TestAuditPersistedTargetUsesInstallCompatibility(t *testing.T) {
-	original := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = original })
+	useHost(t, testLinuxAMD)
 	intent := &config.SelectionDescriptor{LogicalProduct: "diskonaut", Target: &config.SelectionTarget{OS: "linux", Architecture: "amd64", ABI: "glibc"}}
 	for _, name := range []string{"diskonaut-0.11.0-x86_64-unknown-linux-musl.tar.gz", "diskonaut-linux.tar.gz"} {
-		selected, err := NewFilter(&FilterOpts{NonInteractive: true, SelectionIntent: intent}).FilterAssets("diskonaut", []*Asset{{Name: name}}, "")
+		selected, err := NewFilter(&FilterOpts{NonInteractive: true, SelectionIntent: intent}).FilterAssets("diskonaut", []*Asset{{Name: name}})
 		if err != nil || selected.Name != name {
 			t.Fatalf("selection = %#v, %v", selected, err)
 		}
 	}
 	for _, name := range []string{"diskonaut-linux-arm64.tar.gz", "other-linux-amd64.tar.gz"} {
-		if _, err := NewFilter(&FilterOpts{NonInteractive: true, SelectionIntent: intent}).FilterAssets("diskonaut", []*Asset{{Name: name}}, ""); !errors.Is(err, ErrUnavailablePersistedSelection) {
+		if _, err := NewFilter(&FilterOpts{NonInteractive: true, SelectionIntent: intent}).FilterAssets("diskonaut", []*Asset{{Name: name}}); !errors.Is(err, ErrUnavailablePersistedSelection) {
 			t.Fatalf("incompatible selection = %v", err)
 		}
 	}
@@ -140,9 +135,7 @@ func TestAuditUnknownArchiveProductListsEligibleMembers(t *testing.T) {
 }
 
 func TestAuditCompressedNameAndMemberFailure(t *testing.T) {
-	original := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = original })
+	useHost(t, testLinuxAMD)
 	var payload bytes.Buffer
 	writer := gzip.NewWriter(&payload)
 	if _, err := writer.Write([]byte("#!/bin/sh\nexit 0\n")); err != nil {
@@ -157,12 +150,12 @@ func TestAuditCompressedNameAndMemberFailure(t *testing.T) {
 	}
 	for suffix, compressed := range map[string][]byte{"gz": payload.Bytes(), "bz2": bzip} {
 		f := NewFilter(&FilterOpts{NonInteractive: true})
-		result, err := f.ProcessReader("restic_0.18.0_linux_amd64."+suffix, int64(len(compressed)), bytes.NewReader(compressed), "", false)
+		result, err := f.ProcessReader("restic_0.18.0_linux_amd64."+suffix, int64(len(compressed)), bytes.NewReader(compressed), "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer func() {
-			if err := closeReader(result.Source); err != nil {
+			if err := result.Source.(io.Closer).Close(); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -173,7 +166,7 @@ func TestAuditCompressedNameAndMemberFailure(t *testing.T) {
 			t.Fatalf("compressed executable recorded as archive member: %#v", f.SelectionIntent())
 		}
 	}
-	_, err = NewFilter(&FilterOpts{NonInteractive: true}).ProcessReader("tool", 4, strings.NewReader("junk"), "", false)
+	_, err = NewFilter(&FilterOpts{NonInteractive: true}).ProcessReader("tool", 4, strings.NewReader("junk"), "")
 	if !errors.Is(err, ErrNoEligibleArchiveMember) {
 		t.Fatalf("payload failure lost member reason: %v", err)
 	}

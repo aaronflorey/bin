@@ -23,5 +23,6 @@ func newVersionCmd(version string) *versionCmd {
 	}
 
 	root.cmd = cmd
+	markReadOnly(cmd)
 	return root
 }

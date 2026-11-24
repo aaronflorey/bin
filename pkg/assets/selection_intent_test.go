@@ -2,7 +2,6 @@ package assets
 
 import (
 	"errors"
-	"os/exec"
 	"testing"
 
 	"github.com/aaronflorey/bin/pkg/config"
@@ -13,12 +12,12 @@ func TestResolvePersistedSelectionSurvivesVersionedAssetNames(t *testing.T) {
 		LogicalProduct: "tool",
 		Target:         &config.SelectionTarget{OS: "linux", Architecture: "amd64", ABI: "musl"},
 	}
-	request := ReleaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"musl"}}}
+	request := releaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"musl"}}}
 	for _, name := range []string{"tool-v1.2.3-linux-amd64-musl.tar.gz", "tool-v2.0.0-linux-amd64-musl.tar.gz"} {
 		candidate := describeReleaseCandidate(&Asset{Name: name}, "tool")
-		resolved, err := ResolvePersistedSelection([]ReleaseCandidate{candidate}, request, descriptor)
+		resolved, err := resolvePersistedSelection([]ReleaseCandidate{candidate}, request, descriptor)
 		if err != nil || resolved.Candidate.ID != name {
-			t.Fatalf("ResolvePersistedSelection(%q) = %#v, %v", name, resolved, err)
+			t.Fatalf("resolvePersistedSelection(%q) = %#v, %v", name, resolved, err)
 		}
 	}
 }
@@ -31,8 +30,8 @@ func TestResolvePersistedSelectionAllowsWorktrunkMuslBuildOnGlibc(t *testing.T) 
 		Target:         &config.SelectionTarget{OS: "linux", Architecture: "amd64", ABI: "musl"},
 		ArchiveMember:  "worktrunk-x86_64-unknown-linux-musl/wt",
 	}
-	request := ReleaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"glibc"}}}
-	resolved, err := ResolvePersistedSelection([]ReleaseCandidate{candidate}, request, descriptor)
+	request := releaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"glibc"}}}
+	resolved, err := resolvePersistedSelection([]ReleaseCandidate{candidate}, request, descriptor)
 	if err != nil || resolved.Candidate.ID != name {
 		t.Fatalf("Worktrunk persisted selection = %#v, %v", resolved, err)
 	}
@@ -52,7 +51,7 @@ func TestResolvePersistedSelectionRejectsMissingTargetAndVariant(t *testing.T) {
 		{"variant", &config.SelectionDescriptor{LogicalProduct: "tool", Target: &config.SelectionTarget{OS: "linux", Architecture: "amd64", CPUVariant: "avx512"}}, PersistedSelectionVariant},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := ResolvePersistedSelection(candidates, ReleaseCandidateResolutionRequest{}, test.descriptor)
+			_, err := resolvePersistedSelection(candidates, releaseCandidateResolutionRequest{}, test.descriptor)
 			assertPersistedSelectionReason(t, err, test.want)
 		})
 	}
@@ -113,21 +112,19 @@ func TestResolveReleaseArchiveMemberMatchesRealWorldVersionedWrapper(t *testing.
 }
 
 func TestResolvePersistedSelectionPrefersArchiveForPersistedMember(t *testing.T) {
-	originalResolver := resolver
-	resolver = testDarwinARMResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testDarwinARM)
 	descriptor := &config.SelectionDescriptor{
 		LogicalProduct: "mise",
 		Target:         &config.SelectionTarget{OS: "darwin", Architecture: "arm64"},
 		ArchiveMember:  "mise/bin/mise",
 	}
-	request := ReleaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"arm64"}}}
+	request := releaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"arm64"}}}
 
 	candidates := []ReleaseCandidate{
 		describeReleaseCandidate(&Asset{Name: "mise-v2026.9.16-macos-arm64"}, "mise"),
 		describeReleaseCandidate(&Asset{Name: "mise-v2026.9.16-macos-arm64.tar.gz"}, "mise"),
 	}
-	resolved, err := ResolvePersistedSelection(candidates, request, descriptor)
+	resolved, err := resolvePersistedSelection(candidates, request, descriptor)
 	if err != nil {
 		t.Fatalf("ResolvePersistedSelection = %v", err)
 	}
@@ -138,12 +135,12 @@ func TestResolvePersistedSelectionPrefersArchiveForPersistedMember(t *testing.T)
 	selected, err := filter.FilterAssets("mise", []*Asset{
 		{Name: "mise-v2026.9.16-macos-arm64"},
 		{Name: "mise-v2026.9.16-macos-arm64.tar.gz"},
-	}, "")
+	})
 	if err != nil || selected.Name != "mise-v2026.9.16-macos-arm64.tar.gz" {
 		t.Fatalf("FilterAssets selected %#v, %v", selected, err)
 	}
 
-	resolved, err = ResolvePersistedSelection([]ReleaseCandidate{
+	resolved, err = resolvePersistedSelection([]ReleaseCandidate{
 		describeReleaseCandidate(&Asset{Name: "mise-v2026.9.16-macos-arm64"}, "mise"),
 	}, request, descriptor)
 	if err != nil || resolved.Candidate.ID != "mise-v2026.9.16-macos-arm64" {
@@ -151,7 +148,7 @@ func TestResolvePersistedSelectionPrefersArchiveForPersistedMember(t *testing.T)
 	}
 
 	extensionlessDescriptor := &config.SelectionDescriptor{LogicalProduct: "mise", ArchiveMember: "mise/bin/mise"}
-	resolved, err = ResolvePersistedSelection([]ReleaseCandidate{
+	resolved, err = resolvePersistedSelection([]ReleaseCandidate{
 		describeReleaseCandidate(&Asset{Name: "mise"}, "mise"),
 	}, request, extensionlessDescriptor)
 	if err != nil || resolved.Candidate.ID != "mise" {
@@ -161,7 +158,7 @@ func TestResolvePersistedSelectionPrefersArchiveForPersistedMember(t *testing.T)
 
 func TestPersistedMemberPreferenceDoesNotTreatDMGOrZstandardAsMemberArchives(t *testing.T) {
 	dmg := describeReleaseCandidate(&Asset{Name: "tool-macos-arm64.dmg"}, "tool")
-	resolved, err := ResolvePersistedSelection([]ReleaseCandidate{dmg}, ReleaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"arm64"}}}, &config.SelectionDescriptor{LogicalProduct: "tool", Target: &config.SelectionTarget{OS: "darwin", Architecture: "arm64"}})
+	resolved, err := resolvePersistedSelection([]ReleaseCandidate{dmg}, releaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"arm64"}}}, &config.SelectionDescriptor{LogicalProduct: "tool", Target: &config.SelectionTarget{OS: "darwin", Architecture: "arm64"}})
 	if err != nil || resolved.Candidate.ID != dmg.ID {
 		t.Fatalf("DMG resolution = %#v, %v", resolved, err)
 	}
@@ -170,7 +167,7 @@ func TestPersistedMemberPreferenceDoesNotTreatDMGOrZstandardAsMemberArchives(t *
 		describeReleaseCandidate(&Asset{Name: "tool-linux-amd64"}, "tool"),
 		describeReleaseCandidate(&Asset{Name: "tool-linux-amd64.tar.zst"}, "tool"),
 	}
-	resolved, err = ResolvePersistedSelection(candidates, ReleaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}}, PackagePreferences: []ReleasePackageFormat{"standalone"}}, &config.SelectionDescriptor{LogicalProduct: "tool", ArchiveMember: "bin/tool"})
+	resolved, err = resolvePersistedSelection(candidates, releaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}}, PackagePreferences: []ReleasePackageFormat{"standalone"}}, &config.SelectionDescriptor{LogicalProduct: "tool", ArchiveMember: "bin/tool"})
 	if err != nil || resolved.Candidate.ID != "tool-linux-amd64" {
 		t.Fatalf("zstandard preference = %#v, %v", resolved, err)
 	}
@@ -200,19 +197,10 @@ func TestStoredSelectionDescriptorRepairsOnlyPoisonedRawMember(t *testing.T) {
 }
 
 func TestStoredSelectionDescriptorRepairsVersionedNightlyVariant(t *testing.T) {
-	originalResolver, originalLookPath := resolver, lookPath
-	resolver = testDarwinARMResolver
+	useHost(t, testDarwinARM)
 	// Simulate the package manager as well as the target platform so the DMG
 	// fixtures remain eligible on Linux and Windows test runners.
-	lookPath = func(name string) (string, error) {
-		if name == "hdiutil" {
-			return "/usr/bin/hdiutil", nil
-		}
-		return "", exec.ErrNotFound
-	}
-	t.Cleanup(func() {
-		resolver, lookPath = originalResolver, originalLookPath
-	})
+	usePackageManagers(t, "dmg")
 
 	legacyVariant := "nightly.20261007.2787"
 	original := &config.SelectionDescriptor{
@@ -237,7 +225,7 @@ func TestStoredSelectionDescriptorRepairsVersionedNightlyVariant(t *testing.T) {
 	selected, err := NewFilter(&FilterOpts{NonInteractive: true, SystemPackage: true, PackageType: "dmg", SelectionIntent: repaired}).FilterAssets("t3code", []*Asset{
 		{Name: "T3-Code-0.0.46-nightly.20261011.2994-x64.dmg"},
 		{Name: "T3-Code-0.0.46-nightly.20261011.2994-arm64.dmg"},
-	}, "")
+	})
 	if err != nil || selected.Name != "T3-Code-0.0.46-nightly.20261011.2994-arm64.dmg" {
 		t.Fatalf("nightly update selected %#v, %v", selected, err)
 	}
@@ -287,8 +275,7 @@ func TestResolvePersistedArchiveMemberRejectsNormalizedCollisions(t *testing.T) 
 }
 
 func TestResolveReleaseArchiveMemberRejectsExplicitPersistedConflict(t *testing.T) {
-	f := NewFilter(&FilterOpts{SelectionIntent: &config.SelectionDescriptor{ArchiveMember: "bin/tool"}})
-	f.containedFile, f.containedFileSelected = "bin/other", true
+	f := NewFilter(&FilterOpts{AutoSelect: ":bin/other", SelectionIntent: &config.SelectionDescriptor{ArchiveMember: "bin/tool"}})
 	_, err := f.resolveReleaseArchiveMember(resolverInventory(t, "bin/tool", "bin/other"))
 	assertArchiveResolutionReason(t, err, ErrInvalidArchiveMemberSelection, ArchiveMemberInvalidSelection)
 }
@@ -301,5 +288,42 @@ func assertPersistedSelectionReason(t *testing.T, err error, want PersistedSelec
 	var selectionErr *PersistedSelectionError
 	if !errors.As(err, &selectionErr) || selectionErr.Reason != want {
 		t.Fatalf("selection error = %#v, want reason %q", selectionErr, want)
+	}
+}
+
+func TestStoredSelectionDescriptorRepairsPrereleaseVariant(t *testing.T) {
+	useHost(t, testLinuxAMD)
+	stored := "beta.1"
+	binary := &config.Binary{
+		Version:     "v1.2.3-beta.1",
+		SourceAsset: "tool_1.2.3-beta.1_linux_amd64.tar.gz",
+		SelectionIntent: &config.SelectionDescriptor{
+			LogicalProduct: "tool",
+			Target:         &config.SelectionTarget{OS: "linux", Architecture: "amd64"},
+			Variant:        &stored,
+		},
+	}
+
+	descriptor := StoredSelectionDescriptor(binary)
+	if descriptor.Variant == nil || *descriptor.Variant != "" {
+		t.Fatalf("repaired variant = %v, want none", descriptor.Variant)
+	}
+
+	filter := NewFilter(&FilterOpts{NonInteractive: true, SelectionIntent: descriptor})
+	chosen, err := filter.FilterAssets("tool", []*Asset{{Name: "tool_1.2.4_linux_amd64.tar.gz"}, {Name: "tool_1.2.4_linux_arm64.tar.gz"}})
+	if err != nil || chosen.Name != "tool_1.2.4_linux_amd64.tar.gz" {
+		t.Fatalf("FilterAssets() = %v, %v; want the next release of the same build", chosen, err)
+	}
+}
+
+func TestStoredSelectionDescriptorKeepsGenuineVariant(t *testing.T) {
+	stored := "static"
+	binary := &config.Binary{
+		Version:         "v1.2.3",
+		SourceAsset:     "tool-1.2.3-linux-amd64-static",
+		SelectionIntent: &config.SelectionDescriptor{LogicalProduct: "tool", Variant: &stored},
+	}
+	if descriptor := StoredSelectionDescriptor(binary); descriptor.Variant == nil || *descriptor.Variant != "static" {
+		t.Fatalf("variant = %v, want static", descriptor.Variant)
 	}
 }

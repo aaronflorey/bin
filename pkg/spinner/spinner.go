@@ -1,3 +1,5 @@
+// Package spinner draws a progress indicator on stderr while a command works,
+// and gets out of the way when anything else writes to the terminal.
 package spinner
 
 import (
@@ -12,50 +14,42 @@ import (
 )
 
 const (
-	defaultMessage = "Processing..."
+	message        = "Processing..."
 	renderInterval = 100 * time.Millisecond
-	startDelay     = 200 * time.Millisecond
+	// startDelay keeps commands that finish quickly from flashing a spinner.
+	startDelay = 200 * time.Millisecond
 )
 
 var frames = []string{"-", "\\", "|", "/"}
 
 var manager struct {
 	mu      sync.Mutex
-	current *Spinner
+	current *spinner
 }
 
-type Spinner struct {
-	message string
-
+type spinner struct {
 	mu      sync.Mutex
 	running bool
 	paused  bool
 	done    chan struct{}
 }
 
-func Start(message string) *Spinner {
-	if !isEnabled() {
-		return nil
+// Start shows the spinner until Stop. It does nothing unless Enabled.
+func Start() {
+	if !Enabled() {
+		return
 	}
+	Stop()
 
-	if strings.TrimSpace(message) == "" {
-		message = defaultMessage
-	}
-
-	s := &Spinner{
-		message: message,
-		running: true,
-		done:    make(chan struct{}),
-	}
-
+	s := &spinner{running: true, done: make(chan struct{})}
 	manager.mu.Lock()
 	manager.current = s
 	manager.mu.Unlock()
 
 	go s.loop()
-	return s
 }
 
+// Stop removes the spinner from the terminal.
 func Stop() {
 	manager.mu.Lock()
 	current := manager.current
@@ -63,10 +57,12 @@ func Stop() {
 	manager.mu.Unlock()
 
 	if current != nil {
-		current.Stop()
+		current.stop()
 	}
 }
 
+// Pause hides the spinner so a prompt can use the terminal; the returned
+// function shows it again.
 func Pause() func() {
 	manager.mu.Lock()
 	current := manager.current
@@ -76,17 +72,16 @@ func Pause() func() {
 		return func() {}
 	}
 
-	current.Pause()
-	return func() {
-		current.Resume()
-	}
+	current.pause()
+	return current.resume
 }
 
+// Writer wraps w so that every write first removes the spinner.
 func Writer(w io.Writer) io.Writer {
 	return stopWriter{writer: w}
 }
 
-func (s *Spinner) Stop() {
+func (s *spinner) stop() {
 	s.mu.Lock()
 	if !s.running {
 		s.mu.Unlock()
@@ -99,7 +94,7 @@ func (s *Spinner) Stop() {
 	clearLine()
 }
 
-func (s *Spinner) Pause() {
+func (s *spinner) pause() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -111,18 +106,14 @@ func (s *Spinner) Pause() {
 	clearLine()
 }
 
-func (s *Spinner) Resume() {
+func (s *spinner) resume() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if !s.running {
-		return
-	}
 
 	s.paused = false
 }
 
-func (s *Spinner) loop() {
+func (s *spinner) loop() {
 	timer := time.NewTimer(startDelay)
 	defer timer.Stop()
 
@@ -135,36 +126,27 @@ func (s *Spinner) loop() {
 	ticker := time.NewTicker(renderInterval)
 	defer ticker.Stop()
 
-	frameIdx := 0
-	for {
+	for frame := 0; ; frame = (frame + 1) % len(frames) {
 		select {
 		case <-s.done:
 			return
 		case <-ticker.C:
 			s.mu.Lock()
-			running := s.running
-			paused := s.paused
-			message := s.message
+			if s.running && !s.paused {
+				fmt.Fprintf(os.Stderr, "\r%s %s", frames[frame], message)
+			}
 			s.mu.Unlock()
-
-			if !running {
-				return
-			}
-			if paused {
-				continue
-			}
-
-			fmt.Fprintf(os.Stderr, "\r%s %s", frames[frameIdx], message)
-			frameIdx = (frameIdx + 1) % len(frames)
 		}
 	}
 }
 
 func clearLine() {
-	fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", len(defaultMessage)+4))
+	fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", len(message)+2))
 }
 
-func isEnabled() bool {
+// Enabled reports whether stderr is an interactive terminal that can show
+// the spinner and progress bars.
+func Enabled() bool {
 	if os.Getenv("TERM") == "dumb" {
 		return false
 	}
@@ -179,12 +161,4 @@ type stopWriter struct {
 func (w stopWriter) Write(p []byte) (int, error) {
 	Stop()
 	return w.writer.Write(p)
-}
-
-func (w stopWriter) Fd() uintptr {
-	if writer, ok := w.writer.(interface{ Fd() uintptr }); ok {
-		return writer.Fd()
-	}
-
-	return 0
 }

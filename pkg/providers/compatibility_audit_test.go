@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"runtime"
 	"strings"
 	"testing"
@@ -21,16 +20,9 @@ func TestAuditSlashReleaseTag(t *testing.T) {
 	for _, suffix := range []string{"tag/kustomize/v5.7.1", "tag/kustomize%2Fv5.7.1", "download/kustomize/v5.7.1/kustomize.tar.gz", "download/kustomize%2Fv5.7.1/kustomize.tar.gz"} {
 		t.Run(suffix, func(t *testing.T) {
 			raw := "https://github.com/kubernetes-sigs/kustomize/releases/" + suffix
-			normalized, version, explicit, err := NormalizeGitHubURL(raw, "")
-			if err != nil || !explicit || version != "kustomize/v5.7.1" || normalized != "github.com/kubernetes-sigs/kustomize" {
-				t.Fatalf("normalize = %q, %q, %t, %v", normalized, version, explicit, err)
-			}
-			u, err := url.Parse(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := releaseTagFromSegments(providerPathSegments(u)); got != version {
-				t.Fatalf("direct provider tag = %q", got)
+			version := ReleaseTagFromURL(raw, "")
+			if normalized := NormalizeGitHubURL(raw, ""); version != "kustomize/v5.7.1" || normalized != "github.com/kubernetes-sigs/kustomize" {
+				t.Fatalf("normalize = %q, %q", normalized, version)
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/repos/kubernetes-sigs/kustomize/releases/tags/kustomize/v5.7.1" {
@@ -78,7 +70,7 @@ func TestAuditSHA256sumManifest(t *testing.T) {
 			file, err := newTestGitHubProvider(t, server.URL, "jqlang", "jq", "").Fetch(&FetchOpts{NonInteractive: true})
 			if corrupt {
 				if file != nil {
-					_ = closeFileData(file.Data)
+					_ = file.Close()
 				}
 				if !errors.Is(err, assets.ErrChecksumMismatch) {
 					t.Fatalf("expected checksum mismatch, got %v", err)
@@ -89,7 +81,7 @@ func TestAuditSHA256sumManifest(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() {
-				if err := closeFileData(file.Data); err != nil {
+				if err := file.Close(); err != nil {
 					t.Error(err)
 				}
 			}()
@@ -139,7 +131,7 @@ func TestAuditGitHubVersionedArchiveLifecycle(t *testing.T) {
 				if _, err := io.ReadAll(file.Data); err != nil {
 					t.Fatal(err)
 				}
-				if err := closeFileData(file.Data); err != nil {
+				if err := file.Close(); err != nil {
 					t.Fatal(err)
 				}
 				return file

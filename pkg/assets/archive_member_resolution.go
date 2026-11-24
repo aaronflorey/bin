@@ -3,15 +3,14 @@ package assets
 import (
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 )
 
 var (
-	ErrNoEligibleArchiveMember            = errors.New("no eligible archive member")
-	ErrAmbiguousArchiveMember             = errors.New("ambiguous archive member")
-	ErrInvalidArchiveMemberSelection      = errors.New("invalid archive member selection")
-	ErrIncompatibleArchiveMemberSelection = errors.New("incompatible archive member selection")
+	ErrNoEligibleArchiveMember       = errors.New("no eligible archive member")
+	ErrAmbiguousArchiveMember        = errors.New("ambiguous archive member")
+	ErrInvalidArchiveMemberSelection = errors.New("invalid archive member selection")
 )
 
 // ArchiveMemberResolutionReason identifies a member-resolution outcome for
@@ -48,8 +47,6 @@ func (e *ArchiveMemberResolutionError) Unwrap() error {
 		return ErrAmbiguousArchiveMember
 	case ArchiveMemberInvalidSelection:
 		return ErrInvalidArchiveMemberSelection
-	case ArchiveMemberIncompatibleSelection:
-		return ErrIncompatibleArchiveMemberSelection
 	default:
 		return nil
 	}
@@ -66,9 +63,6 @@ type archiveMemberResolutionRequest struct {
 // artifact inventory. It does not mutate the inventory or depend on traversal
 // order. Runtime and payload eligibility are recorded before resolution.
 func resolveArchiveMember(inventory *artifactInventory, request archiveMemberResolutionRequest) (*artifactInventoryEntry, error) {
-	if inventory == nil {
-		return nil, archiveMemberResolutionError(ArchiveMemberNoEligible, "")
-	}
 	if request.explicitSelection || request.explicit != "" {
 		return resolveExplicitArchiveMember(inventory, request.explicit)
 	}
@@ -107,11 +101,7 @@ func resolveExplicitArchiveMember(inventory *artifactInventory, explicit string)
 	if err != nil {
 		return nil, archiveMemberResolutionError(ArchiveMemberInvalidSelection, explicit)
 	}
-	if inventory == nil {
-		return nil, archiveMemberResolutionError(ArchiveMemberInvalidSelection, explicit)
-	}
-	for index := range inventory.entries {
-		entry := &inventory.entries[index]
+	for _, entry := range inventory.entries {
 		if entry.identity != identity {
 			continue
 		}
@@ -124,12 +114,8 @@ func resolveExplicitArchiveMember(inventory *artifactInventory, explicit string)
 }
 
 func eligibleArchiveMembers(inventory *artifactInventory) []*artifactInventoryEntry {
-	if inventory == nil {
-		return nil
-	}
 	candidates := make([]*artifactInventoryEntry, 0, len(inventory.entries))
-	for index := range inventory.entries {
-		entry := &inventory.entries[index]
+	for _, entry := range inventory.entries {
 		if isEligibleArchiveMember(entry) {
 			candidates = append(candidates, entry)
 		}
@@ -147,6 +133,7 @@ func resolveArchiveMemberIdentity(candidates []*artifactInventoryEntry, requeste
 	}
 	requestedIdentity, err := normalizeArtifactMemberIdentity(requested)
 	if err != nil {
+		// A name that cannot be an archive member simply matches nothing.
 		return nil, nil
 	}
 	if normalizeWrapper {
@@ -162,14 +149,7 @@ func resolveArchiveMemberIdentity(candidates []*artifactInventoryEntry, requeste
 			matches = append(matches, entry)
 		}
 	}
-	switch len(matches) {
-	case 0:
-		return nil, nil
-	case 1:
-		return matches[0], nil
-	default:
-		return nil, archiveMemberResolutionErrorWithCandidates(ArchiveMemberAmbiguous, requested, matches)
-	}
+	return uniqueArchiveMember(matches, requested)
 }
 
 func resolveArchiveMemberBasename(candidates []*artifactInventoryEntry, requested string) (*artifactInventoryEntry, error) {
@@ -187,9 +167,18 @@ func resolveArchiveMemberBasename(candidates []*artifactInventoryEntry, requeste
 			matches = append(matches, entry)
 		}
 	}
+	if len(matches) == 0 {
+		return nil, archiveMemberResolutionError(ArchiveMemberNoEligible, requested)
+	}
+	return uniqueArchiveMember(matches, requested)
+}
+
+// uniqueArchiveMember returns the only match, nil when there is none, and an
+// ambiguity error naming every match otherwise.
+func uniqueArchiveMember(matches []*artifactInventoryEntry, requested string) (*artifactInventoryEntry, error) {
 	switch len(matches) {
 	case 0:
-		return nil, archiveMemberResolutionError(ArchiveMemberNoEligible, requested)
+		return nil, nil
 	case 1:
 		return matches[0], nil
 	default:
@@ -198,13 +187,15 @@ func resolveArchiveMemberBasename(candidates []*artifactInventoryEntry, requeste
 }
 
 func normalizeArchiveMemberVersionWrapper(identity string) string {
+	// Identities are validated when inventoried; an invalid one has no leaf to
+	// normalize against.
 	leaf, _ := archiveMemberLeaf(identity)
 	return normalizeArchiveMemberForProduct(identity, leaf)
 }
 
 func normalizeArchiveMemberForProduct(identity, product string) string {
-	if scopeEnd := strings.LastIndex(identity, "!/"); scopeEnd >= 0 {
-		return identity[:scopeEnd+2] + normalizeArchiveMemberForProduct(identity[scopeEnd+2:], product)
+	if scope, member := artifactEntryScope(identity); scope != "" {
+		return scope + scopeSeparator + normalizeArchiveMemberForProduct(member, product)
 	}
 	parts := strings.Split(identity, "/")
 	if len(parts) < 2 {
@@ -245,47 +236,13 @@ func isVersionArchiveWrapper(component, leaf string) bool {
 	return false
 }
 
+// isReleaseTargetSuffix reports whether suffix is only platform and
+// target-triple tokens, each introduced by one delimiter ("-linux_amd64").
 func isReleaseTargetSuffix(suffix string) bool {
-	for suffix != "" {
-		if suffix[0] != '-' && suffix[0] != '_' && suffix[0] != '.' {
-			return false
-		}
-		suffix = suffix[1:]
-		matched := 0
-		for end := len(suffix); end > 0; end-- {
-			if end < len(suffix) && suffix[end] != '-' && suffix[end] != '_' && suffix[end] != '.' {
-				continue
-			}
-			token := strings.ToLower(suffix[:end])
-			if isReleaseTargetToken(token) || token == "unknown" || token == "pc" || token == "msvc" {
-				matched = end
-				break
-			}
-		}
-		if matched == 0 {
-			return false
-		}
-		suffix = suffix[matched:]
-	}
-	return true
-}
-
-func isVersionToken(token string) bool {
-	version := strings.TrimPrefix(token, "v")
-	if version == "" {
-		return false
-	}
-	for _, part := range strings.Split(version, ".") {
-		if part == "" {
-			return false
-		}
-		for _, character := range part {
-			if character < '0' || character > '9' {
-				return false
-			}
-		}
-	}
-	return true
+	tokens, seps := splitName(strings.ToLower(suffix), "-_.")
+	return len(tokens) > 0 && seps[len(tokens)] == "" &&
+		!slices.ContainsFunc(seps[:len(tokens)], func(sep string) bool { return len(sep) != 1 }) &&
+		!slices.ContainsFunc(tokens, func(token string) bool { return !isPlatformToken(token) && !isTripleFillerToken(token) })
 }
 
 func archiveMemberResolutionError(reason ArchiveMemberResolutionReason, member string) error {
@@ -297,6 +254,6 @@ func archiveMemberResolutionErrorWithCandidates(reason ArchiveMemberResolutionRe
 	for _, entry := range entries {
 		candidates = append(candidates, entry.identity)
 	}
-	sort.Strings(candidates)
+	slices.Sort(candidates)
 	return &ArchiveMemberResolutionError{Reason: reason, Member: member, Candidates: candidates}
 }

@@ -38,17 +38,17 @@ func TestWindowsGetBinPathFindsManagedBareNamesOutsidePATH(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			installDir := setupTestConfig(t)
 			path := filepath.Join(installDir, test.stored)
-			if err := config.UpsertBinary(&config.Binary{Path: path}); err != nil {
+			if err := config.UpsertBinaries(&config.Binary{Path: path}); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PATH", t.TempDir())
 
-			resolved, err := getBinPath(test.requested)
+			resolved, err := lookupManagedBinary(config.Get().Bins, test.requested)
 			if err != nil {
-				t.Fatalf("getBinPath(%q) error = %v", test.requested, err)
+				t.Fatalf("lookupManagedBinary(%q) error = %v", test.requested, err)
 			}
 			if resolved != path {
-				t.Fatalf("getBinPath(%q) = %q, want %q", test.requested, resolved, path)
+				t.Fatalf("lookupManagedBinary(%q) = %q, want %q", test.requested, resolved, path)
 			}
 		})
 	}
@@ -57,7 +57,7 @@ func TestWindowsGetBinPathFindsManagedBareNamesOutsidePATH(t *testing.T) {
 func TestWindowsInstallReusesSystemPackageOutsideDefaultPath(t *testing.T) {
 	defaultPath := setupTestConfig(t)
 	destination := filepath.Join(t.TempDir(), "outside", "tool.exe")
-	if pathWithin(defaultPath, destination) {
+	if rel, err := filepath.Rel(defaultPath, destination); err == nil && filepath.IsLocal(rel) {
 		t.Fatalf("test destination %q is within default path %q", destination, defaultPath)
 	}
 
@@ -66,20 +66,20 @@ func TestWindowsInstallReusesSystemPackageOutsideDefaultPath(t *testing.T) {
 		RemoteName:       "tool",
 		URL:              "github.com/acme/tool",
 		Version:          "v1.0.0",
-		InstallMode:      installModeSystemPackage,
+		InstallMode:      config.InstallModeSystemPackage,
 		PackageType:      "dmg",
 		PackagePath:      "tool.dmg",
 		ReleaseTagPrefix: "v",
 	}
 
 	originalRegistry := lifecycleRegistry
-	originalProviderFactory := installProviderFactory
+	originalProviderFactory := newProvider
 	t.Cleanup(func() {
 		lifecycleRegistry = originalRegistry
-		installProviderFactory = originalProviderFactory
+		newProvider = originalProviderFactory
 	})
 
-	installProviderFactory = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return &staticProvider{history: []*providers.ReleaseInfo{{
 			Version: "1.1.0",
 			Assets:  []string{fmt.Sprintf("tool_%s_%s.tar.gz", runtime.GOOS, runtime.GOARCH)},
@@ -90,20 +90,20 @@ func TestWindowsInstallReusesSystemPackageOutsideDefaultPath(t *testing.T) {
 	for mode, strategy := range originalRegistry {
 		registry[mode] = strategy
 	}
-	binaryStrategy := registry[installModeBinary]
-	binaryStrategy.install = func(InstallOpts) (*InstallResult, error) {
+	binaryStrategy := registry[config.InstallModeBinary]
+	binaryStrategy.install = func(installParams) (*installResult, error) {
 		t.Fatal("existing system-package target entered direct-binary installation")
 		return nil, nil
 	}
-	registry[installModeBinary] = binaryStrategy
+	registry[config.InstallModeBinary] = binaryStrategy
 
-	var got InstallOpts
-	systemPackageStrategy := registry[installModeSystemPackage]
-	systemPackageStrategy.install = func(opts InstallOpts) (*InstallResult, error) {
+	var got installParams
+	systemPackageStrategy := registry[config.InstallModeSystemPackage]
+	systemPackageStrategy.install = func(opts installParams) (*installResult, error) {
 		got = opts
-		return &InstallResult{Name: "tool", Version: "1.1.0", Path: destination}, nil
+		return &installResult{Name: "tool", Version: "1.1.0", Path: destination}, nil
 	}
-	registry[installModeSystemPackage] = systemPackageStrategy
+	registry[config.InstallModeSystemPackage] = systemPackageStrategy
 	lifecycleRegistry = registry
 
 	root := newInstallCmd()

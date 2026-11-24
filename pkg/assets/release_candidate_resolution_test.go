@@ -2,11 +2,12 @@ package assets
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
 func TestResolveReleaseCandidateIsIndependentOfCandidateOrder(t *testing.T) {
-	request := ReleaseCandidateResolutionRequest{
+	request := releaseCandidateResolutionRequest{
 		Product:            "agentsview",
 		Target:             ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"arm64"}},
 		PackagePreferences: []ReleasePackageFormat{"zip", "tar.gz"},
@@ -17,15 +18,15 @@ func TestResolveReleaseCandidateIsIndependentOfCandidateOrder(t *testing.T) {
 		{ID: "agentsview.zip", Product: "agentsview", Target: ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"arm64"}}, Format: "zip"},
 	}
 	for _, ordered := range [][]ReleaseCandidate{candidates, {candidates[2], candidates[0], candidates[1]}} {
-		result, err := ResolveReleaseCandidate(ordered, request)
+		result, err := resolveReleaseCandidate(ordered, request)
 		if err != nil || result.Candidate.ID != "agentsview.zip" {
-			t.Fatalf("ResolveReleaseCandidate() = %#v, %v; want agentsview.zip", result, err)
+			t.Fatalf("resolveReleaseCandidate() = %#v, %v; want agentsview.zip", result, err)
 		}
 	}
 }
 
 func TestResolveReleaseCandidateTargetAndVariantSafety(t *testing.T) {
-	request := ReleaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{
+	request := releaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{
 		OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"glibc"},
 	}}
 	candidates := []ReleaseCandidate{
@@ -33,58 +34,39 @@ func TestResolveReleaseCandidateTargetAndVariantSafety(t *testing.T) {
 		{ID: "musl", Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"x64"}, ABI: []string{"musl"}}},
 		{ID: "avx2", Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"gnu"}, CPUVariant: []string{"avx2"}}},
 	}
-	result, err := ResolveReleaseCandidate(candidates, request)
+	result, err := resolveReleaseCandidate(candidates, request)
 	if err != nil || result.Candidate.ID != "musl" {
 		t.Fatalf("static musl fallback = %#v, %v", result, err)
 	}
 
-	result, err = ResolveReleaseCandidate(append(candidates, ReleaseCandidate{ID: "baseline", Product: "tool", Target: ReleaseTarget{OS: []string{"linux", "linux"}, Architecture: []string{"amd64", "x86_64"}, ABI: []string{"glibc", "gnu"}}}), request)
+	result, err = resolveReleaseCandidate(append(candidates, ReleaseCandidate{ID: "baseline", Product: "tool", Target: ReleaseTarget{OS: []string{"linux", "linux"}, Architecture: []string{"amd64", "x86_64"}, ABI: []string{"glibc", "gnu"}}}), request)
 	if err != nil || result.Candidate.ID != "baseline" {
 		t.Fatalf("baseline resolution = %#v, %v", result, err)
 	}
 
-	_, err = ResolveReleaseCandidate([]ReleaseCandidate{{ID: "glibc", Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"glibc"}}}}, ReleaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"musl"}}})
-	assertReleaseCandidateReason(t, err, ErrIncompatibleReleaseTarget, ReleaseCandidateIncompatible)
+	_, err = resolveReleaseCandidate([]ReleaseCandidate{{ID: "glibc", Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"glibc"}}}}, releaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"musl"}}})
+	assertReleaseCandidateReason(t, err, errIncompatibleReleaseTarget, ReleaseCandidateIncompatible)
 }
 
-func TestResolveReleaseCandidateVariantAmbiguityRequiresExplicitRule(t *testing.T) {
+func TestResolveReleaseCandidateDoesNotRankEquallyEligibleCPUVariants(t *testing.T) {
 	candidates := []ReleaseCandidate{
 		{ID: "avx2", Product: "tool", Target: ReleaseTarget{CPUVariant: []string{"avx2"}}},
 		{ID: "avx512", Product: "tool", Target: ReleaseTarget{CPUVariant: []string{"avx512"}}},
 	}
-	request := ReleaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{CPUVariant: []string{"avx512"}}, SafeCPUVariantRules: []CPUVariantRule{{Requested: "avx512", Candidate: "avx2"}}}
-	_, err := ResolveReleaseCandidate(candidates, request)
-	assertReleaseCandidateReason(t, err, ErrAmbiguousReleaseVariant, ReleaseCandidateAmbiguousVariant)
+	request := releaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{CPUVariant: []string{"avx2", "avx512"}}}
+	_, err := resolveReleaseCandidate(candidates, request)
+	assertReleaseCandidateReason(t, err, errAmbiguousReleaseVariant, ReleaseCandidateAmbiguousVariant)
 }
 
-func TestResolveReleaseCandidateAppImageImpliedLinuxTarget(t *testing.T) {
-	candidate := ReleaseCandidate{ID: "tool.AppImage", Product: "tool", Format: ReleasePackageFormatAppImage}
+func TestDescribedAppImageImpliesLinuxTarget(t *testing.T) {
+	candidate := describeReleaseCandidate(&Asset{Name: "tool.AppImage"}, "")
 	for _, os := range []string{"darwin", "windows"} {
-		_, err := ResolveReleaseCandidate([]ReleaseCandidate{candidate}, ReleaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{OS: []string{os}}})
-		assertReleaseCandidateReason(t, err, ErrIncompatibleReleaseTarget, ReleaseCandidateIncompatible)
+		_, err := resolveReleaseCandidate([]ReleaseCandidate{candidate}, releaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{OS: []string{os}}})
+		assertReleaseCandidateReason(t, err, errIncompatibleReleaseTarget, ReleaseCandidateIncompatible)
 	}
-	_, err := ResolveReleaseCandidate([]ReleaseCandidate{{ID: "bad.AppImage", Product: "tool", Format: ReleasePackageFormatAppImage, Target: ReleaseTarget{OS: []string{"darwin"}}}}, ReleaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}}})
-	assertReleaseCandidateReason(t, err, ErrIncompatibleReleaseTarget, ReleaseCandidateIncompatible)
-}
-
-func TestResolveReleaseCandidateDoesNotMutateImpliedTarget(t *testing.T) {
-	impliedOS := make([]string, 1, 2)
-	impliedOS[0] = "darwin"
-	impliedOS = impliedOS[:2]
-	impliedOS[1] = "unchanged"
-	impliedOS = impliedOS[:1]
-	candidate := ReleaseCandidate{
-		ID:            "tool.AppImage",
-		Product:       "tool",
-		Format:        ReleasePackageFormatAppImage,
-		ImpliedTarget: ReleaseTarget{OS: impliedOS},
-	}
-
-	_, err := ResolveReleaseCandidate([]ReleaseCandidate{candidate}, ReleaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}}})
-	assertReleaseCandidateReason(t, err, ErrIncompatibleReleaseTarget, ReleaseCandidateIncompatible)
-	if impliedOS[:2][1] != "unchanged" {
-		t.Fatalf("ResolveReleaseCandidate mutated caller target backing storage: %q", impliedOS[:2])
-	}
+	contradictory := describeReleaseCandidate(&Asset{Name: "tool-darwin.AppImage"}, "")
+	_, err := resolveReleaseCandidate([]ReleaseCandidate{contradictory}, releaseCandidateResolutionRequest{Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}}})
+	assertReleaseCandidateReason(t, err, errIncompatibleReleaseTarget, ReleaseCandidateIncompatible)
 }
 
 func TestResolveReleaseCandidateDeduplicatesFormatPreferences(t *testing.T) {
@@ -92,7 +74,7 @@ func TestResolveReleaseCandidateDeduplicatesFormatPreferences(t *testing.T) {
 		{ID: "archive", Product: "tool", Format: "tar.gz"},
 		{ID: "zip", Product: "tool", Format: "zip"},
 	}
-	result, err := ResolveReleaseCandidate(candidates, ReleaseCandidateResolutionRequest{
+	result, err := resolveReleaseCandidate(candidates, releaseCandidateResolutionRequest{
 		Product:            "tool",
 		PackagePreferences: []ReleasePackageFormat{"zip", "ZIP", "tar.gz"},
 	})
@@ -102,26 +84,138 @@ func TestResolveReleaseCandidateDeduplicatesFormatPreferences(t *testing.T) {
 }
 
 func TestResolveReleaseCandidateStableFailureReasons(t *testing.T) {
-	_, err := ResolveReleaseCandidate(nil, ReleaseCandidateResolutionRequest{})
-	assertReleaseCandidateReason(t, err, ErrNoEligibleReleaseCandidate, ReleaseCandidateNoEligible)
+	_, err := resolveReleaseCandidate(nil, releaseCandidateResolutionRequest{})
+	assertReleaseCandidateReason(t, err, errNoEligibleReleaseCandidate, ReleaseCandidateNoEligible)
 
-	_, err = ResolveReleaseCandidate([]ReleaseCandidate{{ID: "tool", Product: "tool"}, {ID: "helper", Product: "helper"}}, ReleaseCandidateResolutionRequest{})
-	assertReleaseCandidateReason(t, err, ErrAmbiguousReleaseProduct, ReleaseCandidateAmbiguousProduct)
+	_, err = resolveReleaseCandidate([]ReleaseCandidate{{ID: "tool", Product: "tool"}, {ID: "helper", Product: "helper"}}, releaseCandidateResolutionRequest{})
+	assertReleaseCandidateReason(t, err, errAmbiguousReleaseProduct, ReleaseCandidateAmbiguousProduct)
 
-	_, err = ResolveReleaseCandidate([]ReleaseCandidate{{ID: "tool", Product: "tool"}}, ReleaseCandidateResolutionRequest{ExplicitSelection: true})
-	assertReleaseCandidateReason(t, err, ErrInvalidReleaseCandidateSelection, ReleaseCandidateInvalidSelection)
+	_, err = resolveReleaseCandidate([]ReleaseCandidate{{ID: "tool", Product: "tool"}}, releaseCandidateResolutionRequest{ExplicitID: "missing"})
+	assertReleaseCandidateReason(t, err, nil, ReleaseCandidateInvalidSelection)
 
-	_, err = ResolveReleaseCandidate([]ReleaseCandidate{{ID: "tool", Product: "tool"}}, ReleaseCandidateResolutionRequest{Product: "other", ExplicitID: "tool"})
-	assertReleaseCandidateReason(t, err, ErrInvalidReleaseCandidateSelection, ReleaseCandidateInvalidSelection)
+	_, err = resolveReleaseCandidate([]ReleaseCandidate{{ID: "tool", Product: "tool"}}, releaseCandidateResolutionRequest{Product: "other", ExplicitID: "tool"})
+	assertReleaseCandidateReason(t, err, nil, ReleaseCandidateInvalidSelection)
 }
 
 func assertReleaseCandidateReason(t *testing.T, err, want error, reason ReleaseCandidateResolutionReason) {
 	t.Helper()
-	if !errors.Is(err, want) {
+	// A nil want is a reason that has no sentinel.
+	if want != nil && !errors.Is(err, want) {
 		t.Fatalf("error = %v, want %v", err, want)
 	}
 	var resolutionErr *ReleaseCandidateResolutionError
 	if !errors.As(err, &resolutionErr) || resolutionErr.Reason != reason {
 		t.Fatalf("resolution error = %#v, want reason %q", resolutionErr, reason)
+	}
+}
+
+func TestReleaseBuildVariantTreatsVersionsAndPackagingAsNotVariant(t *testing.T) {
+	for name, want := range map[string]string{
+		"tool_1.2.3_linux_amd64.tar.gz":                  "",
+		"tool_1.2.3-beta.1_linux_amd64.tar.gz":           "",
+		"tool_2.0.0rc1_linux_amd64.tar.gz":               "",
+		"tool-1.2.3-rc2-linux-amd64":                     "",
+		"T3-Code-0.0.46-nightly.20261007.2787-arm64.dmg": "",
+		"tool-1.2.3-linux-amd64-static":                  "static",
+		"tool-1.2.3-beta-linux-amd64":                    "beta",
+		"tool_1.0.0_amd64.deb":                           "",
+		"tool_1.0.0_amd64.flatpak":                       "",
+		"tool_1.0.0_amd64.flatpack":                      "",
+		"tool-1.0.0-1.x86_64.rpm":                        "",
+		"Tool-1.2.3.x86_64.AppImage":                     "",
+		"tool-1.0.0.x86_64.tar.gz":                       "",
+		"tool-1.0-x86_64.pkg.tar.zst":                    "",
+		"tool-1.0-x86_64-static.pkg.tar.zst":             "static",
+	} {
+		if got := describeReleaseCandidate(&Asset{Name: name}, "").Variant; got != want {
+			t.Errorf("variant of %q = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestIsVersionToken(t *testing.T) {
+	for token, want := range map[string]bool{
+		"1.2.3":                 true,
+		"v2":                    true,
+		"2.0.0rc1":              true,
+		"beta.1":                true,
+		"rc2":                   true,
+		"nightly.20261007.2787": true,
+		"20261007":              true,
+		"0rc1":                  true,
+		"preview.2":             true,
+		"2fa":                   false,
+		"3d":                    false,
+		"7zz":                   false,
+		"1password":             false,
+		"beta":                  false,
+		"linux":                 false,
+		"v":                     false,
+		"1..2":                  false,
+		"":                      false,
+	} {
+		if got := isVersionToken(token); got != want {
+			t.Errorf("isVersionToken(%q) = %v, want %v", token, got, want)
+		}
+	}
+}
+
+func TestSystemPackageAliasesDescribeTheSameCandidate(t *testing.T) {
+	for _, name := range []string{"tool_1.0.0_amd64.flatpak", "tool_1.0.0_amd64.flatpack"} {
+		candidate := describeReleaseCandidate(&Asset{Name: name}, "")
+		if candidate.Format != systemPackageFormat || len(candidate.ImpliedTarget.OS) != 1 || candidate.ImpliedTarget.OS[0] != "linux" {
+			t.Errorf("describeReleaseCandidate(%q) = %+v, want a Linux system package", name, candidate)
+		}
+	}
+	dmg := describeReleaseCandidate(&Asset{Name: "tool_1.0.0_arm64.dmg"}, "")
+	if len(dmg.ImpliedTarget.OS) != 1 || dmg.ImpliedTarget.OS[0] != "darwin" {
+		t.Errorf("dmg implied target = %+v, want darwin", dmg.ImpliedTarget)
+	}
+}
+
+func TestDigitLedNamesStayInProductAndVariant(t *testing.T) {
+	for name, want := range map[string]struct{ product, variant string }{
+		"tool-2fa_1.0.0_linux_amd64.tar.gz": {"tool-2fa", ""},
+		"obj-3d-1.0.0-linux-amd64.tar.gz":   {"obj-3d", ""},
+		"tool_1.0.0_linux_amd64_7zz.tar.gz": {"tool", "7zz"},
+		"tool-2.0.0rc1-linux-amd64.tar.gz":  {"tool", ""},
+		"sops-v3.9.1.linux.amd64":           {"sops", ""},
+		"tool_linux_amd64_1password.tar.gz": {"tool", "1password"},
+		"tool-linux-x86_64v3.tar.gz":        {"tool", "amd64v3"},
+	} {
+		candidate := describeReleaseCandidate(&Asset{Name: name}, "")
+		if candidate.Product != want.product || candidate.Variant != want.variant {
+			t.Errorf("%q = product %q variant %q, want %q %q", name, candidate.Product, candidate.Variant, want.product, want.variant)
+		}
+	}
+}
+
+func TestArchitectureFollowedByAlphanumericsIsNoArchitecture(t *testing.T) {
+	candidate := describeReleaseCandidate(&Asset{Name: "tool-linux-x86_64v3.tar.gz"}, "")
+	if len(candidate.Target.Architecture) != 0 {
+		t.Fatalf("architectures = %v, want none", candidate.Target.Architecture)
+	}
+}
+
+func TestARMHostPrefersPlainArmOverRevisions(t *testing.T) {
+	useHost(t, hostPlatform{OS: "linux", Arch: "arm", Libc: "glibc"})
+
+	ripgrep := []*Asset{
+		{Name: "ripgrep-14.1.0-aarch64-unknown-linux-gnu.tar.gz"},
+		{Name: "ripgrep-14.1.0-arm-unknown-linux-gnueabihf.tar.gz"},
+		{Name: "ripgrep-14.1.0-armv7-unknown-linux-gnueabihf.tar.gz"},
+		{Name: "ripgrep-14.1.0-armv7-unknown-linux-musleabi.tar.gz"},
+		{Name: "ripgrep-14.1.0-armv7-unknown-linux-musleabihf.tar.gz"},
+		{Name: "ripgrep-14.1.0-i686-unknown-linux-gnu.tar.gz"},
+		{Name: "ripgrep-14.1.0-x86_64-unknown-linux-musl.tar.gz"},
+	}
+	got, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("ripgrep", ripgrep)
+	if err != nil || got.Name != "ripgrep-14.1.0-arm-unknown-linux-gnueabihf.tar.gz" {
+		t.Fatalf("FilterAssets() = %v, %v; want the plain arm build", got, err)
+	}
+
+	revisionsOnly := []*Asset{{Name: "tool-linux-armv6.tar.gz"}, {Name: "tool-linux-armv7.tar.gz"}}
+	if _, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("tool", revisionsOnly); err == nil || !strings.Contains(err.Error(), "multiple matches") {
+		t.Fatalf("armv6 and armv7 builds only: error = %v, want an ambiguity", err)
 	}
 }

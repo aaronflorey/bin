@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,16 +26,12 @@ type mockProvider struct {
 	release          *providers.ReleaseInfo
 	history          []*providers.ReleaseInfo
 	historyErr       error
-	returnNilRelease bool
 	err              error
 }
 
 func (m mockProvider) GetLatestVersion() (*providers.ReleaseInfo, error) {
 	if m.err != nil {
 		return nil, m.err
-	}
-	if m.returnNilRelease {
-		return nil, nil
 	}
 	if m.release != nil {
 		return m.release, nil
@@ -75,7 +72,7 @@ func TestGetLatestVersion(t *testing.T) {
 	cases := []struct {
 		in  *config.Binary
 		m   mockValues
-		out *updateInfo
+		out *providers.ReleaseInfo
 		err string
 	}{
 		{
@@ -87,9 +84,10 @@ func TestGetLatestVersion(t *testing.T) {
 				Provider:   "github",
 			},
 			mockValues{"1.1.1", "https://example.test/acme/tool/releases/download/1.1.1/tool-linux-x64", &oldRelease, nil},
-			&updateInfo{
-				version: "1.1.1",
-				url:     "https://example.test/acme/tool/releases/download/1.1.1/tool-linux-x64",
+			&providers.ReleaseInfo{
+				Version:     "1.1.1",
+				URL:         "https://example.test/acme/tool/releases/download/1.1.1/tool-linux-x64",
+				PublishedAt: &oldRelease,
 			},
 			"",
 		},
@@ -147,126 +145,82 @@ func TestGetLatestVersion(t *testing.T) {
 	}
 }
 
-func TestGetLatestVersionUsesStoredReleaseTagPrefix(t *testing.T) {
-	b := &config.Binary{
-		Path:             "/home/user/bin/tool",
-		Version:          "v1.0.0",
-		URL:              "github.com/acme/tool",
-		Provider:         "github",
-		ReleaseTagPrefix: "pi-v",
-	}
-
-	p := mockProvider{
-		history: []*providers.ReleaseInfo{
-			{Version: "v2.0.0", URL: "https://example.test/core"},
-			{Version: "pi-v1.1.0", URL: "https://example.test/pi"},
+func TestGetLatestVersionStaysOnStoredReleaseLane(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stored      config.Binary
+		provider    mockProvider
+		wantVersion string
+		wantURL     string
+	}{
+		{
+			name:   "stored prefix",
+			stored: config.Binary{Version: "v1.0.0", ReleaseTagPrefix: "pi-v"},
+			provider: mockProvider{history: []*providers.ReleaseInfo{
+				{Version: "v2.0.0", URL: "https://example.test/core"},
+				{Version: "pi-v1.1.0", URL: "https://example.test/pi"},
+			}},
+			wantVersion: "pi-v1.1.0", wantURL: "https://example.test/pi",
 		},
-	}
-
-	got, err := getLatestVersion(b, p)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got == nil {
-		t.Fatal("expected update info")
-	}
-	if got.version != "pi-v1.1.0" {
-		t.Fatalf("unexpected version: %s", got.version)
-	}
-}
-
-func TestGetLatestVersionAutoHealsLegacyPrereleaseReleaseTagPrefix(t *testing.T) {
-	b := &config.Binary{
-		Path:             "/home/user/bin/tool",
-		Version:          "v2.18.0-a734383d-nightly",
-		URL:              "github.com/acme/tool",
-		Provider:         "github",
-		ReleaseTagPrefix: "v",
-	}
-
-	p := mockProvider{
-		history: []*providers.ReleaseInfo{
-			{Version: "v2.18.0", URL: "https://example.test/stable"},
-			{Version: "v2.18.1-b734383d-nightly", URL: "https://example.test/nightly"},
+		{
+			name:   "legacy prefix on a prerelease stays on the prerelease lane",
+			stored: config.Binary{Version: "v2.18.0-a734383d-nightly", ReleaseTagPrefix: "v"},
+			provider: mockProvider{history: []*providers.ReleaseInfo{
+				{Version: "v2.18.0", URL: "https://example.test/stable"},
+				{Version: "v2.18.1-b734383d-nightly", URL: "https://example.test/nightly"},
+			}},
+			wantVersion: "v2.18.1-b734383d-nightly", wantURL: "https://example.test/nightly",
 		},
-	}
-
-	got, err := getLatestVersion(b, p)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got == nil {
-		t.Fatal("expected update info")
-	}
-	if got.version != "v2.18.1-b734383d-nightly" {
-		t.Fatalf("unexpected version: %s", got.version)
-	}
-	if got.url != "https://example.test/nightly" {
-		t.Fatalf("unexpected url: %s", got.url)
-	}
-}
-
-func TestGetLatestVersionAutoHealsLegacyEmptyPrereleaseReleaseTagPrefix(t *testing.T) {
-	b := &config.Binary{
-		Path:             "/home/user/bin/tool",
-		Version:          "1.2.3-rc.1",
-		URL:              "github.com/acme/tool",
-		Provider:         "github",
-		ReleaseTagPrefix: "",
-	}
-
-	p := mockProvider{
-		history: []*providers.ReleaseInfo{
-			{Version: "1.2.3", URL: "https://example.test/stable"},
-			{Version: "1.2.4-rc.1", URL: "https://example.test/rc"},
+		{
+			name:   "legacy empty prefix on a prerelease stays on the prerelease lane",
+			stored: config.Binary{Version: "1.2.3-rc.1"},
+			provider: mockProvider{
+				history: []*providers.ReleaseInfo{
+					{Version: "1.2.3", URL: "https://example.test/stable"},
+					{Version: "1.2.4-rc.1", URL: "https://example.test/rc"},
+				},
+				release: &providers.ReleaseInfo{Version: "1.2.3", URL: "https://example.test/stable"},
+			},
+			wantVersion: "1.2.4-rc.1", wantURL: "https://example.test/rc",
 		},
-		release: &providers.ReleaseInfo{Version: "1.2.3", URL: "https://example.test/stable"},
-	}
-
-	got, err := getLatestVersion(b, p)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got == nil {
-		t.Fatal("expected update info")
-	}
-	if got.version != "1.2.4-rc.1" {
-		t.Fatalf("unexpected version: %s", got.version)
-	}
-	if got.url != "https://example.test/rc" {
-		t.Fatalf("unexpected url: %s", got.url)
-	}
-}
-
-func TestGetLatestVersionKeepsPrefixedPrereleaseOnOwnLane(t *testing.T) {
-	b := &config.Binary{
-		Path:             "/home/user/bin/tool",
-		Version:          "pi-v1.2.3-rc.1",
-		URL:              "github.com/acme/tool",
-		Provider:         "github",
-		ReleaseTagPrefix: "pi-v",
-	}
-
-	p := mockProvider{
-		history: []*providers.ReleaseInfo{
-			{Version: "1.2.4-rc.2", URL: "https://example.test/bare-rc"},
-			{Version: "pi-v1.2.4-rc.2", URL: "https://example.test/pi-v-rc"},
+		{
+			name:   "prefixed prerelease does not jump to the bare lane",
+			stored: config.Binary{Version: "pi-v1.2.3-rc.1", ReleaseTagPrefix: "pi-v"},
+			provider: mockProvider{
+				history: []*providers.ReleaseInfo{
+					{Version: "1.2.4-rc.2", URL: "https://example.test/bare-rc"},
+					{Version: "pi-v1.2.4-rc.2", URL: "https://example.test/pi-v-rc"},
+				},
+				release: &providers.ReleaseInfo{Version: "1.2.4-rc.2", URL: "https://example.test/bare-rc"},
+			},
+			wantVersion: "pi-v1.2.4-rc.2", wantURL: "https://example.test/pi-v-rc",
 		},
-		release: &providers.ReleaseInfo{Version: "1.2.4-rc.2", URL: "https://example.test/bare-rc"},
-	}
-
-	got, err := getLatestVersion(b, p)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got == nil {
-		t.Fatal("expected update info")
-	}
-	if got.version != "pi-v1.2.4-rc.2" {
-		t.Fatalf("unexpected version: %s", got.version)
-	}
-	if got.url != "https://example.test/pi-v-rc" {
-		t.Fatalf("unexpected url: %s", got.url)
+		{
+			name:   "generic source without release history",
+			stored: config.Binary{Version: "0.15.0", URL: "https://downloads.example.test/tool", RemoteName: "tool", Provider: "generic"},
+			provider: mockProvider{id: "generic", release: &providers.ReleaseInfo{
+				Version: "0.16.0", URL: "https://cdn.example.test/tool_0.16.0_darwin_arm64",
+			}},
+			wantVersion: "0.16.0", wantURL: "https://cdn.example.test/tool_0.16.0_darwin_arm64",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := tc.stored
+			b.Path = "/home/user/bin/tool"
+			if b.URL == "" {
+				b.URL = "github.com/acme/tool"
+			}
+			if b.Provider == "" {
+				b.Provider = "github"
+			}
+			got, err := getLatestVersion(&b, tc.provider)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got == nil || got.Version != tc.wantVersion || got.URL != tc.wantURL {
+				t.Fatalf("getLatestVersion() = %+v, want version %q url %q", got, tc.wantVersion, tc.wantURL)
+			}
+		})
 	}
 }
 
@@ -279,7 +233,7 @@ func TestResolveUpdateTargetsWithURL(t *testing.T) {
 		},
 	}
 
-	resolved, explicitVersion, hasExplicitVersion, err := resolveUpdateTargets(bins, []string{"github.com/acme/tool/releases/tag/v1.2.0"})
+	resolved, explicitVersion, err := resolveUpdateTargets(bins, []string{"github.com/acme/tool/releases/tag/v1.2.0"})
 	if err != nil {
 		t.Fatalf("resolveUpdateTargets returned error: %v", err)
 	}
@@ -289,74 +243,47 @@ func TestResolveUpdateTargetsWithURL(t *testing.T) {
 	if explicitVersion != "v1.2.0" {
 		t.Fatalf("unexpected explicit version: %s", explicitVersion)
 	}
-	if !hasExplicitVersion {
-		t.Fatal("expected explicit version to be detected")
-	}
 }
 
-func TestShouldUpdateToExplicitVersion(t *testing.T) {
-	if shouldUpdateToExplicitVersion("1.2.0", "1.1.0") {
-		t.Fatal("should not update when explicit version is older")
-	}
-	if !shouldUpdateToExplicitVersion("1.1.0", "1.2.0") {
-		t.Fatal("should update when explicit version is newer")
-	}
-}
+func TestResolveUpdateTargetsTakesVersionFromEveryForgeReleaseURL(t *testing.T) {
+	const releaseURL = "https://codeberg.org/acme/tool/releases/tag/v1.0.0"
+	bins := map[string]*config.Binary{"/tmp/tool": {Path: "/tmp/tool", URL: releaseURL, Version: "0.9.0"}}
 
-func TestGetLatestVersionSkipsWhenProviderCannotInferVersion(t *testing.T) {
-	b := &config.Binary{
-		Path:       "/home/user/bin/tool",
-		Version:    "1.1.0",
-		URL:        "https://downloads.example.test/tool",
-		RemoteName: "tool",
-		Provider:   "generic",
-	}
-
-	p := mockProvider{id: "generic", returnNilRelease: true}
-	got, err := getLatestVersion(b, p)
+	_, explicitVersion, err := resolveUpdateTargets(bins, []string{releaseURL})
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("resolveUpdateTargets: %v", err)
 	}
-	if got != nil {
-		t.Fatalf("expected nil update info, got %+v", got)
+	if explicitVersion != "v1.0.0" {
+		t.Fatalf("explicit version = %q, want v1.0.0", explicitVersion)
 	}
 }
 
-func TestGetLatestVersionDetectsGenericSemverUpdate(t *testing.T) {
-	b := &config.Binary{
-		Path:       "/home/user/bin/tool",
-		Version:    "0.15.0",
-		URL:        "https://downloads.example.test/tool",
-		RemoteName: "tool",
-		Provider:   "generic",
-	}
-
-	p := mockProvider{
-		id: "generic",
-		release: &providers.ReleaseInfo{
-			Version: "0.16.0",
-			URL:     "https://cdn.example.test/tool_0.16.0_darwin_arm64",
-		},
-	}
-
-	got, err := getLatestVersion(b, p)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got == nil {
-		t.Fatal("expected update info")
-	}
-	if got.version != "0.16.0" {
-		t.Fatalf("unexpected version: %s", got.version)
+func TestIsNewerVersion(t *testing.T) {
+	for _, tc := range []struct {
+		current, candidate string
+		want               bool
+	}{
+		{"1.2.0", "1.1.0", false},
+		{"1.1.0", "1.2.0", true},
+		{"1.2.0", "1.2.0", false},
+		{"1.10.0", "1.9.0", false},
+		{"1.9.0", "1.10.0", true},
+		{"nightly-a", "nightly-b", true},
+		{"nightly-a", "nightly-a", false},
+	} {
+		if got := isNewerVersion(tc.current, tc.candidate); got != tc.want {
+			t.Errorf("isNewerVersion(%q, %q) = %v, want %v", tc.current, tc.candidate, got, tc.want)
+		}
 	}
 }
 
 func TestUpdateWithoutArgsUsesInteractiveSelector(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	outdatedPath := filepath.Join(t.TempDir(), "generic-update-selector-tool")
 	writeTestBinary(t, outdatedPath)
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:     outdatedPath,
 		Version:  "1.0.0",
 		URL:      "https://example.com/generic-update-selector-tool",
@@ -366,7 +293,7 @@ func TestUpdateWithoutArgsUsesInteractiveSelector(t *testing.T) {
 	}
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = func(u, _ string) (providers.Provider, error) {
+	newProvider = func(u, _ string) (providers.Provider, error) {
 		if u != "https://example.com/generic-update-selector-tool" {
 			return nil, fmt.Errorf("unexpected provider request for %s", u)
 		}
@@ -391,11 +318,12 @@ func TestUpdateWithoutArgsUsesInteractiveSelector(t *testing.T) {
 }
 
 func TestUpdateWithArgsSkipsInteractiveSelector(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	outdatedPath := filepath.Join(t.TempDir(), "generic-update-no-selector-tool")
 	writeTestBinary(t, outdatedPath)
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:     outdatedPath,
 		Version:  "1.0.0",
 		URL:      "https://example.com/generic-update-no-selector-tool",
@@ -405,7 +333,7 @@ func TestUpdateWithArgsSkipsInteractiveSelector(t *testing.T) {
 	}
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = func(u, _ string) (providers.Provider, error) {
+	newProvider = func(u, _ string) (providers.Provider, error) {
 		if u != "https://example.com/generic-update-no-selector-tool" {
 			return nil, fmt.Errorf("unexpected provider request for %s", u)
 		}
@@ -432,11 +360,12 @@ func TestUpdateWithArgsSkipsInteractiveSelector(t *testing.T) {
 }
 
 func TestUpdateDryRunNoArgsSkipsInteractiveSelector(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	outdatedPath := filepath.Join(t.TempDir(), "generic-update-dryrun-tool")
 	writeTestBinary(t, outdatedPath)
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:     outdatedPath,
 		Version:  "1.0.0",
 		URL:      "https://example.com/generic-update-dryrun-tool",
@@ -446,7 +375,7 @@ func TestUpdateDryRunNoArgsSkipsInteractiveSelector(t *testing.T) {
 	}
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = func(u, _ string) (providers.Provider, error) {
+	newProvider = func(u, _ string) (providers.Provider, error) {
 		return mockProvider{latestVersion: "1.1.0", latestVersionURL: "https://example.com/generic-update-dryrun-tool/releases/tag/v1.1.0"}, nil
 	}
 
@@ -470,11 +399,12 @@ func TestUpdateDryRunNoArgsSkipsInteractiveSelector(t *testing.T) {
 }
 
 func TestUpdateRequiresYesInNonInteractiveMode(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	outdatedPath := filepath.Join(t.TempDir(), "generic-update-noninteractive-tool")
 	writeTestBinary(t, outdatedPath)
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:     outdatedPath,
 		Version:  "1.0.0",
 		URL:      "https://example.com/generic-update-noninteractive-tool",
@@ -484,7 +414,7 @@ func TestUpdateRequiresYesInNonInteractiveMode(t *testing.T) {
 	}
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = func(u, _ string) (providers.Provider, error) {
+	newProvider = func(u, _ string) (providers.Provider, error) {
 		if u != "https://example.com/generic-update-noninteractive-tool" {
 			return nil, fmt.Errorf("unexpected provider request for %s", u)
 		}
@@ -492,13 +422,11 @@ func TestUpdateRequiresYesInNonInteractiveMode(t *testing.T) {
 	}
 
 	confirmCalled := false
-	cmd.confirm = func(string) error {
+	stubConfirm(t, func(string) error {
 		confirmCalled = true
 		return nil
-	}
-	cmd.isInteractive = func() bool {
-		return false
-	}
+	})
+	stubInteractive(t, false)
 
 	cmd.cmd.SetArgs([]string{outdatedPath})
 	err := cmd.cmd.Execute()
@@ -514,11 +442,12 @@ func TestUpdateRequiresYesInNonInteractiveMode(t *testing.T) {
 }
 
 func TestUpdateYesFlagNoArgsSkipsInteractiveSelector(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	outdatedPath := filepath.Join(t.TempDir(), "generic-update-yes-tool")
 	writeTestBinary(t, outdatedPath)
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:     outdatedPath,
 		Version:  "1.0.0",
 		URL:      "https://example.com/generic-update-yes-tool",
@@ -528,7 +457,7 @@ func TestUpdateYesFlagNoArgsSkipsInteractiveSelector(t *testing.T) {
 	}
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = func(u, _ string) (providers.Provider, error) {
+	newProvider = func(u, _ string) (providers.Provider, error) {
 		return mockProvider{latestVersion: "1.1.0", latestVersionURL: "https://example.com/generic-update-yes-tool/releases/tag/v1.1.0"}, nil
 	}
 
@@ -555,13 +484,12 @@ func TestUpdateAppliesPersistedSelectionIntent(t *testing.T) {
 	}
 	intent := &config.SelectionDescriptor{LogicalProduct: "tool-cli", Target: &config.SelectionTarget{OS: "linux", Architecture: "amd64", ABI: "musl"}, ArchiveMember: "bin/tool"}
 	shell := "fish"
-	if err := config.UpsertBinary(&config.Binary{Path: path, RemoteName: "alias", Version: "1.0.0", URL: "github.com/acme/managed-intent-tool", Provider: "github", PackagePath: "tool-v1/bin/tool", ReleaseTagPrefix: "nightly-", Pinned: true, SelectionIntent: intent, CompletionShell: &shell}); err != nil {
+	if err := config.UpsertBinaries(&config.Binary{Path: path, RemoteName: "alias", Version: "1.0.0", URL: "github.com/acme/managed-intent-tool", Provider: "github", PackagePath: "tool-v1/bin/tool", ReleaseTagPrefix: "nightly-", Pinned: true, SelectionIntent: intent, CompletionShell: &shell}); err != nil {
 		t.Fatal(err)
 	}
 
-	previousFactory := installProviderFactory
-	t.Cleanup(func() { installProviderFactory = previousFactory })
-	installProviderFactory = func(string, string) (providers.Provider, error) {
+	holdNewProvider(t)
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "github", fetchFn: func(opts *providers.FetchOpts) (*providers.File, error) {
 			if opts.AutoSelect != "tool-cli-v2.0.0-linux-amd64-musl.tar.gz" {
 				t.Fatalf("update fetch auto selection = %q", opts.AutoSelect)
@@ -594,7 +522,7 @@ func TestUpdateAppliesPersistedSelectionIntent(t *testing.T) {
 	if updated.Version != "v2.0.0" || updated.RemoteName != "alias" || updated.CompletionShell == nil || *updated.CompletionShell != shell || !updated.Pinned || updated.ReleaseTagPrefix != "nightly-" || updated.SourceAsset != "tool-cli-v2.0.0-linux-amd64-musl.tar.gz" || updated.PackagePath != "tool-v2/bin/tool" {
 		t.Fatalf("update did not preserve managed provenance and state: %#v", updated)
 	}
-	if !equalSelectionDescriptor(updated.SelectionIntent, intent) {
+	if !reflect.DeepEqual(updated.SelectionIntent, intent) {
 		t.Fatalf("update did not persist managed selection intent: %#v", updated.SelectionIntent)
 	}
 	assertCompletionContent(t, shell, "tool", "bundled completion")
@@ -610,6 +538,7 @@ func TestUpdateSelectRequiresSingleTarget(t *testing.T) {
 }
 
 func TestUpdateRetainsManagedDMGBundleAndProviderProduct(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	path := filepath.Join(t.TempDir(), "Fastpotify.app", "Contents", "MacOS", "Fastpotify-bin")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -617,32 +546,29 @@ func TestUpdateRetainsManagedDMGBundleAndProviderProduct(t *testing.T) {
 	}
 	writeTestBinary(t, path)
 	shell := "bash"
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path: path, RemoteName: "spotify", Version: "1.0.0", Hash: "old", URL: "https://example.test/spotify", Provider: "github",
-		InstallMode: installModeSystemPackage, PackageType: "dmg", AppBundle: "Fastpotify.app", PackagePath: "spotify-macos-arm64.dmg", CompletionShell: &shell,
+		InstallMode: config.InstallModeSystemPackage, PackageType: "dmg", AppBundle: "Fastpotify.app", PackagePath: "spotify-macos-arm64.dmg", CompletionShell: &shell,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	originalRegistry := lifecycleRegistry
-	t.Cleanup(func() { lifecycleRegistry = originalRegistry })
+	holdLifecycleRegistry(t)
 	updated := false
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeSystemPackage: {
-			applyStoredFetch: originalRegistry[installModeSystemPackage].applyStoredFetch,
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeSystemPackage: {
+			install: func(opts installParams) (*installResult, error) {
 				updated = true
 				if opts.AppBundle != "Fastpotify.app" || opts.RequestedAppBundle != "" || opts.FetchOpts.PackageName != "spotify" || opts.FetchOpts.BundledCompletionShell != "" || opts.FetchOpts.BundledCompletionCommand != "" {
 					t.Fatalf("update install options = %#v, want stored Fastpotify bundle and spotify product", opts)
 				}
-				return &InstallResult{Version: opts.FetchOpts.Version, Path: opts.Path}, nil
+				return &installResult{Version: opts.FetchOpts.Version, Path: opts.Path}, nil
 			},
-			resolvePath: originalRegistry[installModeSystemPackage].resolvePath,
 		},
 	}
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return mockProvider{latestVersion: "2.0.0", latestVersionURL: "https://example.test/spotify/releases/tag/v2.0.0"}, nil
 	}
 	cmd.cmd.SetArgs([]string{"--yes", path})
@@ -655,6 +581,7 @@ func TestUpdateRetainsManagedDMGBundleAndProviderProduct(t *testing.T) {
 }
 
 func TestUpdateContinuesAfterInstallFailureWithYesFlag(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	paths := seedOutdatedUpdateBinaries(t, []string{
@@ -664,33 +591,26 @@ func TestUpdateContinuesAfterInstallFailureWithYesFlag(t *testing.T) {
 	})
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
+	newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
 		"https://example.com/alpha-update-install-failure-tool": {latestVersion: "1.1.0", latestVersionURL: "https://example.com/alpha-update-install-failure-tool/releases/tag/v1.1.0"},
 		"https://example.com/beta-update-install-failure-tool":  {latestVersion: "1.1.0", latestVersionURL: "https://example.com/beta-update-install-failure-tool/releases/tag/v1.1.0"},
 		"https://example.com/gamma-update-install-failure-tool": {latestVersion: "1.1.0", latestVersionURL: "https://example.com/gamma-update-install-failure-tool/releases/tag/v1.1.0"},
 	})
 
-	originalRegistry := lifecycleRegistry
-	defer func() {
-		lifecycleRegistry = originalRegistry
-	}()
+	holdLifecycleRegistry(t)
 
 	var attemptedPaths []string
 	var succeededPaths []string
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			applyStoredFetch: func(_ *config.Binary, _ *providers.FetchOpts) error {
-				return nil
-			},
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
 				attemptedPaths = append(attemptedPaths, opts.Path)
 				if opts.Path == paths[0] {
 					return nil, fmt.Errorf("mock install failure for %s", opts.Path)
 				}
 				succeededPaths = append(succeededPaths, opts.Path)
-				return &InstallResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
+				return &installResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
 			},
-			resolvePath: originalRegistry[installModeBinary].resolvePath,
 		},
 	}
 
@@ -714,6 +634,7 @@ func TestUpdateContinuesAfterInstallFailureWithYesFlag(t *testing.T) {
 }
 
 func TestUpdateContinuesAfterApplyStoredFetchFailureWithYesFlag(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	paths := seedOutdatedUpdateBinaries(t, []string{
@@ -723,33 +644,23 @@ func TestUpdateContinuesAfterApplyStoredFetchFailureWithYesFlag(t *testing.T) {
 	})
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
+	newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
 		"https://example.com/alpha-update-fetch-failure-tool": {latestVersion: "1.1.0", latestVersionURL: "https://example.com/alpha-update-fetch-failure-tool/releases/tag/v1.1.0"},
 		"https://example.com/beta-update-fetch-failure-tool":  {latestVersion: "1.1.0", latestVersionURL: "https://example.com/beta-update-fetch-failure-tool/releases/tag/v1.1.0"},
 		"https://example.com/gamma-update-fetch-failure-tool": {latestVersion: "1.1.0", latestVersionURL: "https://example.com/gamma-update-fetch-failure-tool/releases/tag/v1.1.0"},
 	})
 
-	originalRegistry := lifecycleRegistry
-	defer func() {
-		lifecycleRegistry = originalRegistry
-	}()
+	holdLifecycleRegistry(t)
 
-	var attemptedPaths []string
+	markStoredMetadataUnsafe(t, paths[0])
+
 	var installedPaths []string
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			applyStoredFetch: func(b *config.Binary, _ *providers.FetchOpts) error {
-				attemptedPaths = append(attemptedPaths, b.Path)
-				if b.Path == paths[0] {
-					return fmt.Errorf("mock stored fetch failure for %s", b.Path)
-				}
-				return nil
-			},
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
 				installedPaths = append(installedPaths, opts.Path)
-				return &InstallResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
+				return &installResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
 			},
-			resolvePath: originalRegistry[installModeBinary].resolvePath,
 		},
 	}
 
@@ -761,15 +672,13 @@ func TestUpdateContinuesAfterApplyStoredFetchFailureWithYesFlag(t *testing.T) {
 	if !strings.Contains(err.Error(), "some updates failed") {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !reflect.DeepEqual(attemptedPaths, paths) {
-		t.Fatalf("unexpected update attempt order: got %v want %v", attemptedPaths, paths)
-	}
 	if !reflect.DeepEqual(installedPaths, paths[1:]) {
 		t.Fatalf("expected later installs to continue after applyStoredFetch failure, got %v want %v", installedPaths, paths[1:])
 	}
 }
 
 func TestUpdateRecordsPerBinaryFailuresAndContinuesWithYesFlag(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	paths := seedOutdatedUpdateBinaries(t, []string{
@@ -781,19 +690,19 @@ func TestUpdateRecordsPerBinaryFailuresAndContinuesWithYesFlag(t *testing.T) {
 		"zeta-update-success-tool",
 	})
 
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:        paths[1],
 		Version:     "1.0.0",
 		URL:         "https://example.com/beta-update-compatibility-failure-tool",
 		Provider:    "github",
-		InstallMode: installModeSystemPackage,
+		InstallMode: config.InstallModeSystemPackage,
 		PackageType: "deb",
 	}); err != nil {
 		t.Fatalf("failed to seed system package binary: %v", err)
 	}
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
+	newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
 		"https://example.com/alpha-update-stored-metadata-failure-tool": {latestVersion: "1.1.0", latestVersionURL: "https://example.com/alpha-update-stored-metadata-failure-tool/releases/tag/v1.1.0"},
 		"https://example.com/beta-update-compatibility-failure-tool":    {latestVersion: "1.1.0", latestVersionURL: "https://example.com/beta-update-compatibility-failure-tool/releases/tag/v1.1.0"},
 		"https://example.com/gamma-update-fetch-failure-tool":           {latestVersion: "1.1.0", latestVersionURL: "https://example.com/gamma-update-fetch-failure-tool/releases/tag/v1.1.0"},
@@ -802,10 +711,7 @@ func TestUpdateRecordsPerBinaryFailuresAndContinuesWithYesFlag(t *testing.T) {
 		"https://example.com/zeta-update-success-tool":                  {latestVersion: "1.1.0", latestVersionURL: "https://example.com/zeta-update-success-tool/releases/tag/v1.1.0"},
 	})
 
-	originalRegistry := lifecycleRegistry
-	defer func() {
-		lifecycleRegistry = originalRegistry
-	}()
+	holdLifecycleRegistry(t)
 
 	originalLog := log.Log
 	defer func() {
@@ -814,19 +720,13 @@ func TestUpdateRecordsPerBinaryFailuresAndContinuesWithYesFlag(t *testing.T) {
 	var logOutput bytes.Buffer
 	log.Log = log.New(&logOutput)
 
-	var applyStoredFetchPaths []string
+	markStoredMetadataUnsafe(t, paths[0])
+
 	var installAttemptPaths []string
 	var installedPaths []string
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			applyStoredFetch: func(b *config.Binary, _ *providers.FetchOpts) error {
-				applyStoredFetchPaths = append(applyStoredFetchPaths, b.Path)
-				if b.Path == paths[0] {
-					return fmt.Errorf("mock stored metadata failure")
-				}
-				return nil
-			},
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
 				installAttemptPaths = append(installAttemptPaths, opts.Path)
 				switch opts.Path {
 				case paths[2]:
@@ -837,21 +737,15 @@ func TestUpdateRecordsPerBinaryFailuresAndContinuesWithYesFlag(t *testing.T) {
 					return nil, fmt.Errorf("mock install failure")
 				default:
 					installedPaths = append(installedPaths, opts.Path)
-					return &InstallResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
+					return &installResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
 				}
 			},
-			resolvePath: originalRegistry[installModeBinary].resolvePath,
 		},
-		installModeSystemPackage: {
-			applyStoredFetch: func(b *config.Binary, _ *providers.FetchOpts) error {
-				applyStoredFetchPaths = append(applyStoredFetchPaths, b.Path)
-				return nil
-			},
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeSystemPackage: {
+			install: func(opts installParams) (*installResult, error) {
 				installAttemptPaths = append(installAttemptPaths, opts.Path)
 				return nil, assets.ErrNoCompatibleFiles
 			},
-			resolvePath: originalRegistry[installModeSystemPackage].resolvePath,
 		},
 	}
 
@@ -862,9 +756,6 @@ func TestUpdateRecordsPerBinaryFailuresAndContinuesWithYesFlag(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "some updates failed") {
 		t.Fatalf("unexpected error: %v", err)
-	}
-	if !reflect.DeepEqual(applyStoredFetchPaths, paths) {
-		t.Fatalf("unexpected applyStoredFetch order: got %v want %v", applyStoredFetchPaths, paths)
 	}
 	if !reflect.DeepEqual(installAttemptPaths, paths[1:]) {
 		t.Fatalf("unexpected install attempt order: got %v want %v", installAttemptPaths, paths[1:])
@@ -888,6 +779,7 @@ func TestUpdateRecordsPerBinaryFailuresAndContinuesWithYesFlag(t *testing.T) {
 }
 
 func TestUpdateStopsAfterInstallFailureWhenContinueOnErrorDisabled(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	paths := seedOutdatedUpdateBinaries(t, []string{
@@ -897,32 +789,25 @@ func TestUpdateStopsAfterInstallFailureWhenContinueOnErrorDisabled(t *testing.T)
 	})
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
+	newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
 		"https://example.com/alpha-update-stop-on-install-failure-tool": {latestVersion: "1.1.0", latestVersionURL: "https://example.com/alpha-update-stop-on-install-failure-tool/releases/tag/v1.1.0"},
 		"https://example.com/beta-update-stop-on-install-failure-tool":  {latestVersion: "1.1.0", latestVersionURL: "https://example.com/beta-update-stop-on-install-failure-tool/releases/tag/v1.1.0"},
 		"https://example.com/gamma-update-stop-on-install-failure-tool": {latestVersion: "1.1.0", latestVersionURL: "https://example.com/gamma-update-stop-on-install-failure-tool/releases/tag/v1.1.0"},
 	})
 
-	originalRegistry := lifecycleRegistry
-	defer func() {
-		lifecycleRegistry = originalRegistry
-	}()
+	holdLifecycleRegistry(t)
 
 	var attemptedPaths []string
 	expectedErr := fmt.Errorf("mock install failure for %s", paths[0])
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			applyStoredFetch: func(_ *config.Binary, _ *providers.FetchOpts) error {
-				return nil
-			},
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
 				attemptedPaths = append(attemptedPaths, opts.Path)
 				if opts.Path == paths[0] {
 					return nil, expectedErr
 				}
-				return &InstallResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
+				return &installResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
 			},
-			resolvePath: originalRegistry[installModeBinary].resolvePath,
 		},
 	}
 
@@ -931,7 +816,7 @@ func TestUpdateStopsAfterInstallFailureWhenContinueOnErrorDisabled(t *testing.T)
 	if err == nil {
 		t.Fatal("expected first install failure")
 	}
-	if err != expectedErr {
+	if !errors.Is(err, expectedErr) {
 		t.Fatalf("expected original install failure, got %v", err)
 	}
 	if !reflect.DeepEqual(attemptedPaths, paths[:1]) {
@@ -943,6 +828,7 @@ func TestUpdateStopsAfterInstallFailureWhenContinueOnErrorDisabled(t *testing.T)
 }
 
 func TestUpdateInteractivePromptPreservesDiscoveryFailuresForFinalExit(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	paths := seedOutdatedUpdateBinaries(t, []string{
@@ -952,7 +838,7 @@ func TestUpdateInteractivePromptPreservesDiscoveryFailuresForFinalExit(t *testin
 	})
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = func(u, _ string) (providers.Provider, error) {
+	newProvider = func(u, _ string) (providers.Provider, error) {
 		switch u {
 		case "https://example.com/alpha-update-discovery-failure-tool":
 			return nil, fmt.Errorf("mock discovery failure for %s", u)
@@ -975,30 +861,21 @@ func TestUpdateInteractivePromptPreservesDiscoveryFailuresForFinalExit(t *testin
 	}
 
 	confirmCalled := false
-	cmd.confirm = func(string) error {
+	stubConfirm(t, func(string) error {
 		confirmCalled = true
 		return nil
-	}
-	cmd.isInteractive = func() bool {
-		return true
-	}
+	})
+	stubInteractive(t, true)
 
-	originalRegistry := lifecycleRegistry
-	defer func() {
-		lifecycleRegistry = originalRegistry
-	}()
+	holdLifecycleRegistry(t)
 
 	var installedPaths []string
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			applyStoredFetch: func(_ *config.Binary, _ *providers.FetchOpts) error {
-				return nil
-			},
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
 				installedPaths = append(installedPaths, opts.Path)
-				return &InstallResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
+				return &installResult{Name: filepath.Base(opts.Path), Version: opts.FetchOpts.Version, Path: opts.Path}, nil
 			},
-			resolvePath: originalRegistry[installModeBinary].resolvePath,
 		},
 	}
 
@@ -1028,6 +905,7 @@ func TestUpdateInteractivePromptPreservesDiscoveryFailuresForFinalExit(t *testin
 }
 
 func TestUpdateInteractivePromptNoSelectionPreservesDiscoveryFailuresForFinalExit(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	seedOutdatedUpdateBinaries(t, []string{
@@ -1036,7 +914,7 @@ func TestUpdateInteractivePromptNoSelectionPreservesDiscoveryFailuresForFinalExi
 	})
 
 	cmd := newUpdateCmd()
-	cmd.newProvider = func(u, _ string) (providers.Provider, error) {
+	newProvider = func(u, _ string) (providers.Provider, error) {
 		switch u {
 		case "https://example.com/alpha-update-discovery-failure-tool":
 			return nil, fmt.Errorf("mock discovery failure for %s", u)
@@ -1055,13 +933,11 @@ func TestUpdateInteractivePromptNoSelectionPreservesDiscoveryFailuresForFinalExi
 		}
 		return nil, nil
 	}
-	cmd.confirm = func(string) error {
+	stubConfirm(t, func(string) error {
 		t.Fatal("did not expect confirmation prompt when nothing was selected")
 		return nil
-	}
-	cmd.isInteractive = func() bool {
-		return true
-	}
+	})
+	stubInteractive(t, true)
 
 	originalLog := log.Log
 	defer func() {
@@ -1103,8 +979,10 @@ func seedOutdatedUpdateBinaries(t *testing.T, names []string) []string {
 	paths := make([]string, 0, len(names))
 	for _, name := range names {
 		path := filepath.Join(t.TempDir(), name)
-		writeTestBinary(t, path)
-		if err := config.UpsertBinary(&config.Binary{
+		if err := os.WriteFile(path, sharedRunnableTestPayload, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.UpsertBinaries(&config.Binary{
 			Path:     path,
 			Version:  "1.0.0",
 			URL:      fmt.Sprintf("https://example.com/%s", name),
@@ -1115,4 +993,14 @@ func seedOutdatedUpdateBinaries(t *testing.T, names []string) []string {
 		paths = append(paths, path)
 	}
 	return paths
+}
+
+// markStoredMetadataUnsafe makes a stored record fail applyStoredFetch.
+func markStoredMetadataUnsafe(t *testing.T, path string) {
+	t.Helper()
+	unsafe := config.CloneBinary(config.Get().Bins[path])
+	unsafe.SourceAsset = "tool.patch"
+	if err := config.UpsertBinaries(unsafe); err != nil {
+		t.Fatal(err)
+	}
 }

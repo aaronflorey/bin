@@ -1,25 +1,19 @@
 package cmd
 
+// exitError carries a specific process exit code through the command chain.
 type exitError struct {
-	err     error
-	code    int
-	details string
+	err  error
+	code int
 }
 
-// nolint:unused
-func wrapErrorWithCode(err error, code int, details string) *exitError {
-	return &exitError{
-		err:     err,
-		code:    code,
-		details: details,
-	}
-}
-
-// nolint:unused
-func wrapError(err error, log string) *exitError {
-	return wrapErrorWithCode(err, 1, log)
+func wrapErrorWithCode(err error, code int) *exitError {
+	return &exitError{err: err, code: code}
 }
 
 func (e *exitError) Error() string {
 	return e.err.Error()
+}
+
+func (e *exitError) Unwrap() error {
+	return e.err
 }

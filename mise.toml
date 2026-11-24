@@ -18,7 +18,7 @@ run = "go build -o bin/bin ."
 
 [tasks.fmt]
 description = "Format staged files"
-run = "hk fix --no-fast-fail"
+run = "hk fix --no-fail-fast"
 
 [tasks.fmt-all]
 description = "Format all files"

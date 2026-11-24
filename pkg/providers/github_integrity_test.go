@@ -75,15 +75,12 @@ func TestGitHubFetchDigestSourcePriorityAndFailures(t *testing.T) {
 				if file.InstalledIntegrity == nil || file.InstalledIntegrity.Algorithm != "sha256" || file.InstalledIntegrity.Expected == "" || file.InstalledIntegrity.Observed == "" || file.InstalledIntegrity.Source == "" || file.InstalledIntegrity.Scope != "installed" || file.InstalledIntegrity.Result != "verified" {
 					t.Fatalf("missing verified installed integrity record: %#v", file.InstalledIntegrity)
 				}
-				if !file.ProcessingUnchanged {
-					t.Fatal("plain payload was not recorded as unchanged")
-				}
 				if closer, ok := file.Data.(interface{ Close() error }); ok {
 					_ = closer.Close()
 				}
 			} else {
 				var integrityErr *checksumIntegrityError
-				if !errors.As(err, &integrityErr) || integrityErr.State != checksumFailed || integrityErr.Reason != tt.wantFailureReason {
+				if !errors.As(err, &integrityErr) || integrityErr.Reason != tt.wantFailureReason {
 					t.Fatalf("unexpected integrity error: %v", err)
 				}
 			}
@@ -131,8 +128,8 @@ func TestGitHubFetchArchiveDoesNotInheritDownloadIntegrity(t *testing.T) {
 	if file.DownloadIntegrity == nil || file.DownloadIntegrity.Expected != fmtDigest(sum) || file.DownloadIntegrity.Source != filename+".sha256" {
 		t.Fatalf("unexpected download integrity record: %#v", file.DownloadIntegrity)
 	}
-	if file.InstalledIntegrity != nil || file.ExpectedSHA != "" || file.ProcessingUnchanged {
-		t.Fatalf("archive inherited download verification: installed=%#v expected=%q unchanged=%v", file.InstalledIntegrity, file.ExpectedSHA, file.ProcessingUnchanged)
+	if file.InstalledIntegrity != nil {
+		t.Fatalf("archive inherited download verification: installed=%#v", file.InstalledIntegrity)
 	}
 }
 

@@ -2,7 +2,6 @@ package assets
 
 import (
 	"errors"
-	"sort"
 )
 
 // ArtifactEvidence is a read-only record of the identity and processing
@@ -49,8 +48,6 @@ type ArchiveEvidence struct {
 	Candidates []string
 }
 
-// ArchiveMemberDecision records the classification and eligibility facts the
-// resolver computed for one inventory member.
 type ArchiveMemberDecision struct {
 	Identity         string
 	Class            string
@@ -60,22 +57,19 @@ type ArchiveMemberDecision struct {
 	Selected         bool
 }
 
-// ArtifactIntegrityEvidence records the derived digests for the downloaded
-// bytes and the bytes handed to the installer. UnchangedBytes reports whether
-// processing passed the download through without transforming it.
+// ArtifactIntegrityEvidence holds the digests of the downloaded bytes and of
+// the bytes handed to the installer. UnchangedBytes is true when processing
+// passed the download through untransformed.
 type ArtifactIntegrityEvidence struct {
 	DownloadSHA256  string
 	InstalledSHA256 string
 	UnchangedBytes  bool
 }
 
-// Evidence returns a detached copy of the resolver and processing decisions
-// recorded for this filter. It returns nil when nothing has been recorded.
+// Evidence returns the resolver and processing decisions recorded for this
+// filter. It returns nil when nothing has been recorded.
 func (f *Filter) Evidence() *ArtifactEvidence {
-	if f == nil {
-		return nil
-	}
-	return f.evidence.clone()
+	return f.evidence
 }
 
 // EvidenceFromError returns the typed artifact evidence associated with a
@@ -91,7 +85,7 @@ func EvidenceFromError(err error) *ArtifactEvidence {
 	}
 	if errors.As(err, &carrier) {
 		if evidence := carrier.artifactEvidence(); evidence != nil {
-			return evidence.clone()
+			return evidence
 		}
 	}
 	return failureEvidence(err)
@@ -123,8 +117,8 @@ func (f *Filter) attachEvidence(err error) error {
 	return &evidenceError{err: err, evidence: evidence}
 }
 
-// failureEvidence maps the bare typed resolution errors to their stable
-// reasons. It is the fallback for failures that do not carry filter evidence.
+// failureEvidence is the fallback for failures that do not carry filter
+// evidence: it maps the bare typed resolution errors to their stable reasons.
 func failureEvidence(err error) *ArtifactEvidence {
 	if reason, persisted, ambiguous, ok := releaseFailureFacts(err); ok {
 		return &ArtifactEvidence{Release: ReleaseEvidence{
@@ -139,12 +133,10 @@ func failureEvidence(err error) *ArtifactEvidence {
 	return nil
 }
 
-// releaseFailureFacts extracts the stable reason and ambiguous identities from a
-// release failure. It reports false when err carries no release reason.
 func releaseFailureFacts(err error) (reason ReleaseCandidateResolutionReason, persisted PersistedSelectionReason, ambiguous []string, ok bool) {
 	var resolutionErr *ReleaseCandidateResolutionError
 	if errors.As(err, &resolutionErr) {
-		return resolutionErr.Reason, "", sortedCopy(resolutionErr.Candidates), true
+		return resolutionErr.Reason, "", resolutionErr.Candidates, true
 	}
 	var persistedErr *PersistedSelectionError
 	if errors.As(err, &persistedErr) {
@@ -156,12 +148,10 @@ func releaseFailureFacts(err error) (reason ReleaseCandidateResolutionReason, pe
 	return "", "", nil, false
 }
 
-// archiveFailureFacts extracts the stable reason and candidate identities from an
-// archive-member failure. It reports false when err carries no archive reason.
 func archiveFailureFacts(err error) (ArchiveMemberResolutionReason, []string, bool) {
 	var archiveErr *ArchiveMemberResolutionError
 	if errors.As(err, &archiveErr) {
-		return archiveErr.Reason, sortedCopy(archiveErr.Candidates), true
+		return archiveErr.Reason, archiveErr.Candidates, true
 	}
 	return "", nil, false
 }
@@ -176,10 +166,7 @@ func (f *Filter) evidenceRecord() *ArtifactEvidence {
 // recordReleaseResolution annotates every described candidate with the
 // eligibility already computed by resolution. It never reranks; the selected
 // candidate and eligible set come directly from the resolution result.
-func (f *Filter) recordReleaseResolution(candidates []ReleaseCandidate, resolution *ReleaseCandidateResolution) {
-	if resolution == nil {
-		return
-	}
+func (f *Filter) recordReleaseResolution(candidates []ReleaseCandidate, resolution *releaseCandidateResolution) {
 	eligible := make(map[string]struct{}, len(resolution.EligibleCandidates))
 	for _, candidate := range resolution.EligibleCandidates {
 		eligible[candidate.ID] = struct{}{}
@@ -188,7 +175,7 @@ func (f *Filter) recordReleaseResolution(candidates []ReleaseCandidate, resoluti
 	for _, candidate := range candidates {
 		_, ok := eligible[candidate.ID]
 		decisions = append(decisions, ReleaseCandidateDecision{
-			Candidate: cloneReleaseCandidate(candidate),
+			Candidate: candidate,
 			Eligible:  ok,
 			Selected:  candidate.ID == resolution.Candidate.ID,
 		})
@@ -199,7 +186,7 @@ func (f *Filter) recordReleaseResolution(candidates []ReleaseCandidate, resoluti
 func (f *Filter) recordReleaseFailure(candidates []ReleaseCandidate, err error) {
 	release := ReleaseEvidence{Candidates: make([]ReleaseCandidateDecision, 0, len(candidates))}
 	for _, candidate := range candidates {
-		release.Candidates = append(release.Candidates, ReleaseCandidateDecision{Candidate: cloneReleaseCandidate(candidate)})
+		release.Candidates = append(release.Candidates, ReleaseCandidateDecision{Candidate: candidate})
 	}
 	release.Reason, release.PersistedReason, release.Ambiguous, _ = releaseFailureFacts(err)
 	f.evidenceRecord().Release = release
@@ -209,9 +196,6 @@ func (f *Filter) recordReleaseFailure(candidates []ReleaseCandidate, err error) 
 // asset the command will actually use, including interactive fallback paths
 // that recovered after an initial ambiguity.
 func (f *Filter) completeReleaseSelection(identity string) {
-	if f == nil || identity == "" {
-		return
-	}
 	release := &f.evidenceRecord().Release
 	release.Selected = identity
 	release.Reason = ""
@@ -229,12 +213,8 @@ func (f *Filter) completeReleaseSelection(identity string) {
 // recordArchiveInventory snapshots the owned inventory after eligibility facts
 // have been recorded, before any member is selected or prompted for.
 func (f *Filter) recordArchiveInventory(inventory *artifactInventory) {
-	if inventory == nil {
-		return
-	}
 	entries := make([]ArchiveMemberDecision, 0, len(inventory.entries))
-	for index := range inventory.entries {
-		entry := &inventory.entries[index]
+	for _, entry := range inventory.entries {
 		entries = append(entries, ArchiveMemberDecision{
 			Identity:         entry.identity,
 			Class:            entry.class.String(),
@@ -257,9 +237,6 @@ func (f *Filter) recordArchiveFailure(err error) {
 }
 
 func (f *Filter) setArchiveSelection(identity string) {
-	if f == nil || identity == "" {
-		return
-	}
 	archive := &f.evidenceRecord().Archive
 	archive.Selected = identity
 	archive.Reason = ""
@@ -270,76 +247,16 @@ func (f *Filter) setArchiveSelection(identity string) {
 }
 
 func (f *Filter) recordTransformation(format artifactFormat) {
-	if format == artifactFormatPlain {
-		return
-	}
 	evidence := f.evidenceRecord()
-	evidence.Transformations = append(evidence.Transformations, format.String())
+	evidence.Transformations = append(evidence.Transformations, string(format))
 }
 
 func (f *Filter) recordProcessingIntegrity(final *finalFile) {
-	if f == nil || final == nil {
-		return
-	}
 	f.evidenceRecord().Integrity = ArtifactIntegrityEvidence{
 		DownloadSHA256:  final.DownloadSHA256,
 		InstalledSHA256: final.InstalledSHA256,
 		UnchangedBytes:  final.UnchangedBytes,
 	}
-}
-
-func (e *ArtifactEvidence) clone() *ArtifactEvidence {
-	if e == nil {
-		return nil
-	}
-	cloned := &ArtifactEvidence{
-		Transformations: append([]string(nil), e.Transformations...),
-		Integrity:       e.Integrity,
-		Release: ReleaseEvidence{
-			Selected:        e.Release.Selected,
-			Reason:          e.Release.Reason,
-			PersistedReason: e.Release.PersistedReason,
-			Ambiguous:       append([]string(nil), e.Release.Ambiguous...),
-		},
-		Archive: ArchiveEvidence{
-			Selected:   e.Archive.Selected,
-			Reason:     e.Archive.Reason,
-			Candidates: append([]string(nil), e.Archive.Candidates...),
-		},
-	}
-	for _, decision := range e.Release.Candidates {
-		cloned.Release.Candidates = append(cloned.Release.Candidates, ReleaseCandidateDecision{
-			Candidate: cloneReleaseCandidate(decision.Candidate),
-			Eligible:  decision.Eligible,
-			Selected:  decision.Selected,
-		})
-	}
-	cloned.Archive.Entries = append(cloned.Archive.Entries, e.Archive.Entries...)
-	return cloned
-}
-
-func cloneReleaseCandidate(candidate ReleaseCandidate) ReleaseCandidate {
-	candidate.Target = cloneReleaseTarget(candidate.Target)
-	candidate.ImpliedTarget = cloneReleaseTarget(candidate.ImpliedTarget)
-	return candidate
-}
-
-func cloneReleaseTarget(target ReleaseTarget) ReleaseTarget {
-	return ReleaseTarget{
-		OS:           append([]string(nil), target.OS...),
-		Architecture: append([]string(nil), target.Architecture...),
-		ABI:          append([]string(nil), target.ABI...),
-		CPUVariant:   append([]string(nil), target.CPUVariant...),
-	}
-}
-
-func sortedCopy(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	sorted := append([]string(nil), values...)
-	sort.Strings(sorted)
-	return sorted
 }
 
 func (c artifactEntryClass) String() string {

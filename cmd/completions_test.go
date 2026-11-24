@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aaronflorey/bin/pkg/binfs"
+	"github.com/aaronflorey/bin/pkg/completion"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
 )
@@ -19,13 +21,11 @@ import (
 func TestCompletionSyncGeneratesDefaultAndExplicitCompletions(t *testing.T) {
 	requirePOSIXShellFixture(t)
 
-	originalElevated := completionProcessElevated
-	completionProcessElevated = func() bool { return false }
-	t.Cleanup(func() { completionProcessElevated = originalElevated })
+	notElevated(t)
 
 	for _, shell := range []string{"bash", "zsh", "fish"} {
-		t.Run(shell+" default", func(t *testing.T) {
-			setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, installModeBinary)
+		t.Run(shell, func(t *testing.T) {
+			setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, config.InstallModeBinary)
 			output, err := runCompletionSync(t, "tool", shell)
 			if err != nil {
 				t.Fatalf("sync %s completion: %v", shell, err)
@@ -35,23 +35,10 @@ func TestCompletionSyncGeneratesDefaultAndExplicitCompletions(t *testing.T) {
 				t.Fatalf("sync output = %q, want installed path and %s setup guidance", output, shell)
 			}
 		})
-
-		t.Run(shell+" explicit argv", func(t *testing.T) {
-			setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, installModeBinary)
-			marker := filepath.Join(t.TempDir(), "shell-interpreted")
-			argument := "$(touch " + marker + ")"
-			if _, err := runCompletionSync(t, "tool", shell, "--", "custom", argument); err != nil {
-				t.Fatalf("sync explicit %s completion: %v", shell, err)
-			}
-			assertCompletionContent(t, shell, "tool", "custom|"+argument)
-			if _, err := os.Stat(marker); !os.IsNotExist(err) {
-				t.Fatalf("generator argument was interpreted by a shell, marker stat error = %v", err)
-			}
-		})
 	}
 
-	t.Run("literal double dash is a generator argument", func(t *testing.T) {
-		setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s|%s' "$1" "$2" "$3"`, installModeBinary)
+	t.Run("arguments after the first double dash are the generator argv", func(t *testing.T) {
+		setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s|%s' "$1" "$2" "$3"`, config.InstallModeBinary)
 		if _, err := runCompletionSync(t, "tool", "bash", "--", "custom", "--", "literal"); err != nil {
 			t.Fatalf("sync completion with literal double dash: %v", err)
 		}
@@ -101,11 +88,11 @@ func TestCompletionSyncLoadsOwnedCompletionInSupportedShells(t *testing.T) {
 
 			home := t.TempDir()
 			t.Setenv("HOME", home)
-			binaryPath := setupCompletionSyncBinary(t, "tool", "tool", test.generator, installModeBinary)
+			binaryPath := setupCompletionSyncBinary(t, "tool", "tool", test.generator, config.InstallModeBinary)
 			if _, err := runCompletionSync(t, "tool", test.shell); err != nil {
 				t.Fatalf("sync %s completion: %v", test.shell, err)
 			}
-			destination, err := completionDestination(os.Getenv("BIN_CONFIG"), test.shell, "tool")
+			destination, err := completion.Destination(os.Getenv("BIN_CONFIG"), test.shell, "tool")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,13 +116,11 @@ func TestCompletionSyncLoadsOwnedCompletionInSupportedShells(t *testing.T) {
 }
 
 func TestCompletionSyncRejectsUnsafeTargetsWithoutReplacingCompletion(t *testing.T) {
-	originalElevated := completionProcessElevated
-	completionProcessElevated = func() bool { return false }
-	t.Cleanup(func() { completionProcessElevated = originalElevated })
+	notElevated(t)
 
 	t.Run("invalid shell", func(t *testing.T) {
-		setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeBinary)
-		_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
+		setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, config.InstallModeBinary)
+		_, destination := publishExistingCompletion(t, "tool", "bash", "existing")
 		if _, err := runCompletionSync(t, "tool", "Bash"); err == nil {
 			t.Fatal("sync accepted mixed-case shell")
 		}
@@ -143,8 +128,8 @@ func TestCompletionSyncRejectsUnsafeTargetsWithoutReplacingCompletion(t *testing
 	})
 
 	t.Run("unmanaged", func(t *testing.T) {
-		setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeBinary)
-		_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
+		setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, config.InstallModeBinary)
+		_, destination := publishExistingCompletion(t, "tool", "bash", "existing")
 		if _, err := runCompletionSync(t, "not-managed", "bash"); err == nil {
 			t.Fatal("sync accepted unmanaged binary")
 		}
@@ -152,8 +137,8 @@ func TestCompletionSyncRejectsUnsafeTargetsWithoutReplacingCompletion(t *testing
 	})
 
 	t.Run("missing", func(t *testing.T) {
-		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeBinary)
-		_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
+		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, config.InstallModeBinary)
+		_, destination := publishExistingCompletion(t, "tool", "bash", "existing")
 		if err := os.Remove(binaryPath); err != nil {
 			t.Fatal(err)
 		}
@@ -163,24 +148,12 @@ func TestCompletionSyncRejectsUnsafeTargetsWithoutReplacingCompletion(t *testing
 		assertFileContent(t, destination, "existing")
 	})
 
-	t.Run("changed", func(t *testing.T) {
-		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeBinary)
-		_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
-		if err := os.WriteFile(binaryPath, []byte("#!/bin/sh\nprintf changed\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := runCompletionSync(t, "tool", "bash"); err == nil {
-			t.Fatal("sync accepted changed binary")
-		}
-		assertFileContent(t, destination, "existing")
-	})
-
 	t.Run("not executable", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("Windows does not use Unix executable permission bits")
 		}
-		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeBinary)
-		_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
+		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, config.InstallModeBinary)
+		_, destination := publishExistingCompletion(t, "tool", "bash", "existing")
 		if err := os.Chmod(binaryPath, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -191,8 +164,8 @@ func TestCompletionSyncRejectsUnsafeTargetsWithoutReplacingCompletion(t *testing
 	})
 
 	t.Run("non-regular", func(t *testing.T) {
-		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeBinary)
-		_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
+		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, config.InstallModeBinary)
+		_, destination := publishExistingCompletion(t, "tool", "bash", "existing")
 		if err := os.Remove(binaryPath); err != nil {
 			t.Fatal(err)
 		}
@@ -209,8 +182,8 @@ func TestCompletionSyncRejectsUnsafeTargetsWithoutReplacingCompletion(t *testing
 		if runtime.GOOS == "windows" {
 			t.Skip("creating a symlink requires privileges on Windows")
 		}
-		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeBinary)
-		_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
+		binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, config.InstallModeBinary)
+		_, destination := publishExistingCompletion(t, "tool", "bash", "existing")
 		target := filepath.Join(t.TempDir(), "target")
 		if err := os.WriteFile(target, []byte("#!/bin/sh\nprintf completion\n"), 0o755); err != nil {
 			t.Fatal(err)
@@ -226,102 +199,30 @@ func TestCompletionSyncRejectsUnsafeTargetsWithoutReplacingCompletion(t *testing
 		}
 		assertFileContent(t, destination, "existing")
 	})
-
-	t.Run("system package", func(t *testing.T) {
-		setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeSystemPackage)
-		destination, err := completionDestination(os.Getenv("BIN_CONFIG"), "bash", "tool")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(destination, []byte("existing"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := runCompletionSync(t, "tool", "bash"); err == nil {
-			t.Fatal("sync accepted system-package target")
-		}
-		assertFileContent(t, destination, "existing")
-	})
 }
 
-func TestCompletionSyncGeneratorFailuresPreserveExistingCompletion(t *testing.T) {
+func TestCompletionSyncRequiresExplicitArgvForRenamedCommand(t *testing.T) {
 	requirePOSIXShellFixture(t)
 
-	originalElevated := completionProcessElevated
-	completionProcessElevated = func() bool { return false }
-	t.Cleanup(func() { completionProcessElevated = originalElevated })
+	notElevated(t)
 
-	for name, body := range map[string]string{
-		"empty":    `exit 0`,
-		"non-text": `printf '\377'`,
-		"nonzero":  `printf output; exit 7`,
-		"overflow": `head -c 1048577 /dev/zero`,
-		"timeout":  `sleep 30`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			setupCompletionSyncBinary(t, "tool", "tool", body, installModeBinary)
-			_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
-			if _, err := runCompletionSync(t, "tool", "bash"); err == nil {
-				t.Fatal("sync accepted failed generator")
-			}
-			assertFileContent(t, destination, "existing")
-		})
+	const command = "bin-test-renamed-command"
+	setupCompletionSyncBinary(t, command, "upstream", `printf '%s|%s' "$1" "$2"`, config.InstallModeBinary)
+	if _, err := runCompletionSync(t, command, "fish"); err == nil {
+		t.Fatal("sync generated a default completion for renamed command")
 	}
-}
-
-func TestCompletionSyncRejectsOwnershipConflictAndAllowsExplicitRenamedCommand(t *testing.T) {
-	requirePOSIXShellFixture(t)
-
-	originalElevated := completionProcessElevated
-	completionProcessElevated = func() bool { return false }
-	t.Cleanup(func() { completionProcessElevated = originalElevated })
-
-	t.Run("ownership conflict", func(t *testing.T) {
-		setupCompletionSyncBinary(t, "tool", "tool", `printf completion`, installModeBinary)
-		destination, err := completionDestination(os.Getenv("BIN_CONFIG"), "bash", "tool")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(destination, []byte("other owner"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := config.UpsertBinary(&config.Binary{Path: filepath.Join(t.TempDir(), "other"), Hash: "other", InstallMode: installModeBinary, CompletionOwnership: map[string]*config.CompletionOwnershipRecord{
-			"bash": {Path: destination, SHA256: completionHash([]byte("other owner"))},
-		}}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := runCompletionSync(t, "tool", "bash"); err == nil {
-			t.Fatal("sync replaced a completion owned by another binary")
-		}
-		assertFileContent(t, destination, "other owner")
-	})
-
-	t.Run("renamed command requires explicit argv", func(t *testing.T) {
-		const command = "bin-test-renamed-command"
-		setupCompletionSyncBinary(t, command, "upstream", `printf '%s|%s' "$1" "$2"`, installModeBinary)
-		if _, err := runCompletionSync(t, command, "fish"); err == nil {
-			t.Fatal("sync generated a default completion for renamed command")
-		}
-		if _, err := runCompletionSync(t, command, "fish", "--", "custom", "fish"); err != nil {
-			t.Fatalf("sync explicit argv for renamed command: %v", err)
-		}
-		assertCompletionContent(t, "fish", command, "custom|fish")
-	})
+	if _, err := runCompletionSync(t, command, "fish", "--", "custom", "fish"); err != nil {
+		t.Fatalf("sync explicit argv for renamed command: %v", err)
+	}
+	assertCompletionContent(t, "fish", command, "custom|fish")
 }
 
 func TestCompletionSyncPrefersMatchingBundledCompletion(t *testing.T) {
 	requirePOSIXShellFixture(t)
 
-	originalElevated := completionProcessElevated
-	completionProcessElevated = func() bool { return false }
-	t.Cleanup(func() { completionProcessElevated = originalElevated })
+	notElevated(t)
 
-	binaryPath := setupCompletionSyncBinary(t, "tool", "tool", "exit 42", installModeBinary)
+	binaryPath := setupCompletionSyncBinary(t, "tool", "tool", "exit 42", config.InstallModeBinary)
 	binary := configureCompletionSyncSource(t, binaryPath)
 	installed, err := os.ReadFile(binaryPath)
 	if err != nil {
@@ -329,8 +230,8 @@ func TestCompletionSyncPrefersMatchingBundledCompletion(t *testing.T) {
 	}
 	stream := &trackingReadCloser{reader: bytes.NewReader(installed)}
 
-	originalFactory := completionProviderFactory
-	completionProviderFactory = func(url, provider string) (providers.Provider, error) {
+	originalFactory := newProvider
+	newProvider = func(url, provider string) (providers.Provider, error) {
 		if url != binary.URL || provider != binary.Provider {
 			t.Fatalf("provider construction = (%q, %q), want (%q, %q)", url, provider, binary.URL, binary.Provider)
 		}
@@ -347,7 +248,7 @@ func TestCompletionSyncPrefersMatchingBundledCompletion(t *testing.T) {
 			return &providers.File{Data: stream, BundledCompletion: []byte("bundled completion")}, nil
 		}}, nil
 	}
-	t.Cleanup(func() { completionProviderFactory = originalFactory })
+	t.Cleanup(func() { newProvider = originalFactory })
 
 	if _, err := runCompletionSync(t, "tool", "bash"); err != nil {
 		t.Fatalf("sync bundled completion: %v", err)
@@ -361,9 +262,7 @@ func TestCompletionSyncPrefersMatchingBundledCompletion(t *testing.T) {
 func TestCompletionSyncFallsBackWhenBundledCompletionIsAbsentOrMismatched(t *testing.T) {
 	requirePOSIXShellFixture(t)
 
-	originalElevated := completionProcessElevated
-	completionProcessElevated = func() bool { return false }
-	t.Cleanup(func() { completionProcessElevated = originalElevated })
+	notElevated(t)
 
 	for name, fetched := range map[string]func([]byte) *providers.File{
 		"absent": func(installed []byte) *providers.File {
@@ -374,7 +273,7 @@ func TestCompletionSyncFallsBackWhenBundledCompletionIsAbsentOrMismatched(t *tes
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf native`, installModeBinary)
+			binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf native`, config.InstallModeBinary)
 			configureCompletionSyncSource(t, binaryPath)
 			installed, err := os.ReadFile(binaryPath)
 			if err != nil {
@@ -383,13 +282,13 @@ func TestCompletionSyncFallsBackWhenBundledCompletionIsAbsentOrMismatched(t *tes
 			file := fetched(installed)
 			stream := file.Data.(*trackingReadCloser)
 
-			originalFactory := completionProviderFactory
-			completionProviderFactory = func(string, string) (providers.Provider, error) {
+			originalFactory := newProvider
+			newProvider = func(string, string) (providers.Provider, error) {
 				return fetchBinaryTestProvider{id: "github", fetchFn: func(*providers.FetchOpts) (*providers.File, error) {
 					return file, nil
 				}}, nil
 			}
-			t.Cleanup(func() { completionProviderFactory = originalFactory })
+			t.Cleanup(func() { newProvider = originalFactory })
 
 			if _, err := runCompletionSync(t, "tool", "bash"); err != nil {
 				t.Fatalf("sync fallback completion: %v", err)
@@ -405,38 +304,36 @@ func TestCompletionSyncFallsBackWhenBundledCompletionIsAbsentOrMismatched(t *tes
 func TestCompletionSyncBypassesBundledFetchForExplicitAndEffectfulSources(t *testing.T) {
 	requirePOSIXShellFixture(t)
 
-	originalElevated := completionProcessElevated
-	completionProcessElevated = func() bool { return false }
-	t.Cleanup(func() { completionProcessElevated = originalElevated })
+	notElevated(t)
 
 	for name, setup := range map[string]func(*testing.T) string{
 		"explicit argv": func(t *testing.T) string {
-			path := setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, installModeBinary)
+			path := setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, config.InstallModeBinary)
 			configureCompletionSyncSource(t, path)
 			return path
 		},
 		"docker source": func(t *testing.T) string {
-			path := setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, installModeBinary)
+			path := setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, config.InstallModeBinary)
 			binary, err := config.GetBinary(path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			binary.URL = "docker://example/tool:1.2.3"
 			binary.Provider = "docker"
-			if err := config.UpsertBinary(binary); err != nil {
+			if err := config.UpsertBinaries(binary); err != nil {
 				t.Fatal(err)
 			}
 			return path
 		},
 		"go-install source": func(t *testing.T) string {
-			path := setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, installModeBinary)
+			path := setupCompletionSyncBinary(t, "tool", "tool", `printf '%s|%s' "$1" "$2"`, config.InstallModeBinary)
 			binary, err := config.GetBinary(path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			binary.URL = "goinstall://example.test/acme/tool@v1.2.3"
 			binary.Provider = "goinstall"
-			if err := config.UpsertBinary(binary); err != nil {
+			if err := config.UpsertBinaries(binary); err != nil {
 				t.Fatal(err)
 			}
 			return path
@@ -444,12 +341,12 @@ func TestCompletionSyncBypassesBundledFetchForExplicitAndEffectfulSources(t *tes
 	} {
 		t.Run(name, func(t *testing.T) {
 			setup(t)
-			originalFactory := completionProviderFactory
-			completionProviderFactory = func(string, string) (providers.Provider, error) {
+			originalFactory := newProvider
+			newProvider = func(string, string) (providers.Provider, error) {
 				t.Fatal("bundled provider construction was not bypassed")
 				return nil, nil
 			}
-			t.Cleanup(func() { completionProviderFactory = originalFactory })
+			t.Cleanup(func() { newProvider = originalFactory })
 
 			args := []string{"tool", "bash"}
 			want := "completion|bash"
@@ -465,33 +362,27 @@ func TestCompletionSyncBypassesBundledFetchForExplicitAndEffectfulSources(t *tes
 	}
 }
 
-func TestCompletionSyncFetchFailureClosesResultAndDoesNotFallback(t *testing.T) {
+func TestCompletionSyncFetchFailureDoesNotFallback(t *testing.T) {
 	requirePOSIXShellFixture(t)
 
-	originalElevated := completionProcessElevated
-	completionProcessElevated = func() bool { return false }
-	t.Cleanup(func() { completionProcessElevated = originalElevated })
+	notElevated(t)
 
-	binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf native`, installModeBinary)
+	binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf native`, config.InstallModeBinary)
 	configureCompletionSyncSource(t, binaryPath)
-	_, destination := publishExistingCompletion(t, "tool", "bash", "tool", "existing")
-	stream := &trackingReadCloser{reader: strings.NewReader("failed fetch result")}
+	_, destination := publishExistingCompletion(t, "tool", "bash", "existing")
 
-	originalFactory := completionProviderFactory
-	completionProviderFactory = func(string, string) (providers.Provider, error) {
+	originalFactory := newProvider
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "github", fetchFn: func(*providers.FetchOpts) (*providers.File, error) {
-			return &providers.File{Data: stream}, errors.New("fetch failed")
+			return nil, errors.New("fetch failed")
 		}}, nil
 	}
-	t.Cleanup(func() { completionProviderFactory = originalFactory })
+	t.Cleanup(func() { newProvider = originalFactory })
 
 	if _, err := runCompletionSync(t, "tool", "bash"); err == nil || !strings.Contains(err.Error(), "fetch failed") {
 		t.Fatalf("sync fetch error = %v, want fetch failure", err)
 	}
 	assertFileContent(t, destination, "existing")
-	if stream.closeCount != 1 {
-		t.Fatalf("fetched stream close count = %d, want 1", stream.closeCount)
-	}
 }
 
 func TestCompletionSyncRejectsMissingOrChangedBinaryBeforeBundledFetch(t *testing.T) {
@@ -508,16 +399,16 @@ func TestCompletionSyncRejectsMissingOrChangedBinaryBeforeBundledFetch(t *testin
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf native`, installModeBinary)
+			binaryPath := setupCompletionSyncBinary(t, "tool", "tool", `printf native`, config.InstallModeBinary)
 			configureCompletionSyncSource(t, binaryPath)
 			invalidate(t, binaryPath)
 
-			originalFactory := completionProviderFactory
-			completionProviderFactory = func(string, string) (providers.Provider, error) {
+			originalFactory := newProvider
+			newProvider = func(string, string) (providers.Provider, error) {
 				t.Fatal("bundled provider construction occurred for invalid binary")
 				return nil, nil
 			}
-			t.Cleanup(func() { completionProviderFactory = originalFactory })
+			t.Cleanup(func() { newProvider = originalFactory })
 
 			if _, err := runCompletionSync(t, "tool", "bash"); err == nil {
 				t.Fatal("sync accepted invalid binary")
@@ -548,7 +439,7 @@ func setupCompletionSyncBinary(t *testing.T, name, remoteName, body, installMode
 		t.Fatal(err)
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(contents))
-	if err := config.UpsertBinary(&config.Binary{Path: path, RemoteName: remoteName, Hash: hash, InstallMode: installMode}); err != nil {
+	if err := config.UpsertBinaries(&config.Binary{Path: path, RemoteName: remoteName, Hash: hash, InstallMode: installMode}); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -570,23 +461,19 @@ func configureCompletionSyncSource(t *testing.T, binaryPath string) *config.Bina
 		ArchiveMember:  "bin/tool",
 		Target:         &config.SelectionTarget{OS: "linux", Architecture: "amd64", CPUVariant: "avx2"},
 	}
-	if err := config.UpsertBinary(binary); err != nil {
+	if err := config.UpsertBinaries(binary); err != nil {
 		t.Fatal(err)
 	}
 	return binary
 }
 
-func publishExistingCompletion(t *testing.T, binary, shell, command, content string) (string, string) {
+func publishExistingCompletion(t *testing.T, binary, shell, content string) (string, string) {
 	t.Helper()
-	binaryPath, err := getBinPath(binary)
+	binaryPath, err := lookupManagedBinary(config.Get().Bins, binary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	managed, err := config.GetBinary(binaryPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	destination, err := publishManagedCompletion(binaryPath, managed.Hash, shell, command, []byte(content))
+	destination, err := completion.Install(binaryPath, shell, func() ([]byte, error) { return []byte(content), nil }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -606,7 +493,7 @@ func runCompletionSync(t *testing.T, args ...string) (string, error) {
 
 func assertCompletionContent(t *testing.T, shell, command, want string) {
 	t.Helper()
-	destination, err := completionDestination(os.Getenv("BIN_CONFIG"), shell, command)
+	destination, err := completion.Destination(os.Getenv("BIN_CONFIG"), shell, command)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,5 +518,21 @@ func shellSetupTerm(shell string) string {
 		return "fish_complete_path"
 	default:
 		return ""
+	}
+}
+
+func requirePOSIXShellFixture(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell fixture")
+	}
+}
+
+// notElevated skips tests that run installed executables, which bin refuses
+// to do while elevated.
+func notElevated(t *testing.T) {
+	t.Helper()
+	if binfs.ProcessElevated() {
+		t.Skip("bin does not run installed executables while elevated")
 	}
 }

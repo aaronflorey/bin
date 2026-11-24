@@ -44,7 +44,7 @@ func TestGitHubFetchAppliesAndReturnsSelectionIntent(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := closeFileData(file.Data); err != nil {
+		if err := file.Close(); err != nil {
 			t.Errorf("close fetched file: %v", err)
 		}
 	})

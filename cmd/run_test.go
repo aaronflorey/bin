@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -10,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aaronflorey/bin/pkg/assets"
+	"github.com/aaronflorey/bin/pkg/binfs"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
 )
@@ -76,16 +77,18 @@ func TestParseRunTargetSingleURL(t *testing.T) {
 }
 
 func TestRunForwardsArgsAfterDash(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	provider := &runTestProvider{name: "tool", version: "1.2.3", content: runnableRunScript}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
 
 	var gotPath string
 	var gotArgs []string
-	cmd.execCommand = helperExecCommand(t, 0, func(name string, args []string) {
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 0, func(name string, args []string) {
 		gotPath = name
 		gotArgs = args
 	})
@@ -117,14 +120,16 @@ func TestRunForwardsArgsAfterDash(t *testing.T) {
 }
 
 func TestRunClosesFetchedStreamAfterCaching(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	stream := &trackingReadCloser{reader: strings.NewReader(runnableRunScript)}
 	provider := &runTestProvider{name: "tool", version: "1.2.3", data: stream}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
-	cmd.execCommand = helperExecCommand(t, 0, nil)
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 0, nil)
 
 	cmd.cmd.SetArgs([]string{"github.com/cli/cli"})
 	if err := cmd.cmd.Execute(); err != nil {
@@ -136,11 +141,12 @@ func TestRunClosesFetchedStreamAfterCaching(t *testing.T) {
 }
 
 func TestRunClosesFetchedStreamAfterCachePathFailure(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	stream := &trackingReadCloser{reader: strings.NewReader(runnableRunScript)}
 	provider := &runTestProvider{name: "../tool", version: "1.2.3", data: stream}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return t.TempDir(), nil }
 
 	cmd.cmd.SetArgs([]string{"github.com/cli/cli"})
@@ -153,15 +159,17 @@ func TestRunClosesFetchedStreamAfterCachePathFailure(t *testing.T) {
 }
 
 func TestRunForwardsArgsWithoutDashAfterURL(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	provider := &runTestProvider{name: "tool", version: "1.2.3", content: runnableRunScript}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
 
 	var gotArgs []string
-	cmd.execCommand = helperExecCommand(t, 0, func(name string, args []string) {
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 0, func(name string, args []string) {
 		gotArgs = args
 	})
 
@@ -176,13 +184,15 @@ func TestRunForwardsArgsWithoutDashAfterURL(t *testing.T) {
 }
 
 func TestRunReusesCachedExecutableWhenVersionAlreadyExists(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	provider := &runTestProvider{name: "tool", version: "1.0.0", content: runnableRunScript}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
-	cmd.execCommand = helperExecCommand(t, 0, nil)
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 0, nil)
 
 	cachePath := filepath.Join(cacheDir, "bin", "tool-1.0.0")
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
@@ -207,11 +217,12 @@ func TestRunReusesCachedExecutableWhenVersionAlreadyExists(t *testing.T) {
 }
 
 func TestRunSkipsFetchWhenIndexedCacheExists(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	provider := &runTestProvider{name: "tool", version: "1.0.0", content: runnableRunScript}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
 
 	cachePath := filepath.Join(cacheDir, "bin", "tool-1.0.0")
@@ -222,16 +233,12 @@ func TestRunSkipsFetchWhenIndexedCacheExists(t *testing.T) {
 		t.Fatalf("seed cache file: %v", err)
 	}
 
-	resolved, err := resolveFetchRequest("github.com/cli/cli", "", providers.FetchOpts{})
-	if err != nil {
-		t.Fatalf("resolve request: %v", err)
-	}
-	if err := recordCachedRunBinary(cmd.userCacheDir, resolved.url, provider.version, cachePath); err != nil {
-		t.Fatalf("record cache index: %v", err)
-	}
+	resolved := resolveFetchRequest("github.com/cli/cli", "", providers.FetchOpts{})
+	recordRunCache(t, cacheDir, resolved.url, provider.version, cachePath)
 
 	var gotPath string
-	cmd.execCommand = helperExecCommand(t, 0, func(name string, args []string) {
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 0, func(name string, args []string) {
 		gotPath = name
 	})
 
@@ -251,7 +258,7 @@ func TestRunSkipsFetchWhenIndexedCacheExists(t *testing.T) {
 func TestRunCachePathRejectsProviderNameOutsideCache(t *testing.T) {
 	cacheDir := t.TempDir()
 
-	_, err := runCachePath(func() (string, error) { return cacheDir, nil }, "../../escape", "1.0.0")
+	_, err := testRunCache(t, cacheDir).pathFor("../../escape", "1.0.0")
 	if err == nil {
 		t.Fatal("expected unsafe provider name to be rejected")
 	}
@@ -259,15 +266,15 @@ func TestRunCachePathRejectsProviderNameOutsideCache(t *testing.T) {
 
 func TestRunCacheVersionComponentsDoNotCollide(t *testing.T) {
 	cacheDir := t.TempDir()
-	userCacheDir := func() (string, error) { return cacheDir, nil }
+	cache := testRunCache(t, cacheDir)
 	unsafeVersion := "a/b"
 	literalVersion := "v-YS9i"
 
-	unsafePath, err := runCachePath(userCacheDir, "tool", unsafeVersion)
+	unsafePath, err := cache.pathFor("tool", unsafeVersion)
 	if err != nil {
 		t.Fatalf("unsafe version cache path: %v", err)
 	}
-	literalPath, err := runCachePath(userCacheDir, "tool", literalVersion)
+	literalPath, err := cache.pathFor("tool", literalVersion)
 	if err != nil {
 		t.Fatalf("literal version cache path: %v", err)
 	}
@@ -289,17 +296,10 @@ func TestRunCacheVersionComponentsDoNotCollide(t *testing.T) {
 	}
 
 	const url = "https://example.test/tool"
-	if err := recordCachedRunBinary(userCacheDir, url, unsafeVersion, unsafePath); err != nil {
-		t.Fatalf("record unsafe version: %v", err)
-	}
-	if err := recordCachedRunBinary(userCacheDir, url, literalVersion, literalPath); err != nil {
-		t.Fatalf("record literal version: %v", err)
-	}
+	cache.record(url, unsafeVersion, unsafePath)
+	cache.record(url, literalVersion, literalPath)
 	for version, wantPath := range map[string]string{unsafeVersion: unsafePath, literalVersion: literalPath} {
-		gotPath, ok, err := lookupCachedRunBinary(userCacheDir, url, version)
-		if err != nil {
-			t.Fatalf("lookup version %q: %v", version, err)
-		}
+		gotPath, ok := cache.lookup(url, version)
 		if !ok || gotPath != wantPath {
 			t.Fatalf("unexpected cache lookup for version %q: got (%q, %t), want %q", version, gotPath, ok, wantPath)
 		}
@@ -307,21 +307,23 @@ func TestRunCacheVersionComponentsDoNotCollide(t *testing.T) {
 }
 
 func TestRunEncodesReleaseLaneVersionInCacheFilename(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	version := "release/1.0\\stable"
 	provider := &runTestProvider{name: "tool", version: version, content: runnableRunScript}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
-	cmd.execCommand = helperExecCommand(t, 0, nil)
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 0, nil)
 
 	cmd.cmd.SetArgs([]string{"github.com/cli/cli"})
 	if err := cmd.cmd.Execute(); err != nil {
 		t.Fatalf("unexpected first run command error: %v", err)
 	}
 
-	cachePath, err := runCachePath(cmd.userCacheDir, provider.name, version)
+	cachePath, err := testRunCache(t, cacheDir).pathFor(provider.name, version)
 	if err != nil {
 		t.Fatalf("cache path: %v", err)
 	}
@@ -329,26 +331,15 @@ func TestRunEncodesReleaseLaneVersionInCacheFilename(t *testing.T) {
 	if err != nil || relativePath == ".." || strings.HasPrefix(relativePath, ".."+string(filepath.Separator)) || filepath.Dir(relativePath) != "." {
 		t.Fatalf("cache path escaped cache directory: %q", cachePath)
 	}
-	if err := assets.ValidatePortableName(filepath.Base(cachePath)); err != nil {
+	if err := binfs.ValidatePortableName(filepath.Base(cachePath)); err != nil {
 		t.Fatalf("cache filename is not portable: %v", err)
 	}
 	if _, err := os.Stat(cachePath); err != nil {
 		t.Fatalf("expected contained cache file: %v", err)
 	}
 
-	resolved, err := resolveFetchRequest("github.com/cli/cli", "", providers.FetchOpts{})
-	if err != nil {
-		t.Fatalf("resolve request: %v", err)
-	}
-	indexPath, err := runCacheIndexPath(cmd.userCacheDir)
-	if err != nil {
-		t.Fatalf("cache index path: %v", err)
-	}
-	index, err := loadRunCacheIndex(indexPath)
-	if err != nil {
-		t.Fatalf("load cache index: %v", err)
-	}
-	if got := index[runCacheKey(resolved.url, version)]; got != cachePath {
+	resolved := resolveFetchRequest("github.com/cli/cli", "", providers.FetchOpts{})
+	if got, _ := testRunCache(t, cacheDir).lookup(resolved.url, version); got != cachePath {
 		t.Fatalf("cache index lost version identity: got path %q", got)
 	}
 
@@ -362,18 +353,17 @@ func TestRunEncodesReleaseLaneVersionInCacheFilename(t *testing.T) {
 }
 
 func TestRunAutomaticallyPrunesOldCacheVersionsForURL(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	provider := &runTestProvider{name: "tool", version: "1.1.0", content: runnableRunScript}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
-	cmd.execCommand = helperExecCommand(t, 0, nil)
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 0, nil)
 
-	resolved, err := resolveFetchRequest("github.com/cli/cli", "", providers.FetchOpts{})
-	if err != nil {
-		t.Fatalf("resolve request: %v", err)
-	}
+	resolved := resolveFetchRequest("github.com/cli/cli", "", providers.FetchOpts{})
 
 	currentPath := filepath.Join(cacheDir, "bin", "tool-1.1.0")
 	oldPath := filepath.Join(cacheDir, "bin", "tool-1.0.0")
@@ -387,12 +377,8 @@ func TestRunAutomaticallyPrunesOldCacheVersionsForURL(t *testing.T) {
 		t.Fatalf("seed old cache file: %v", err)
 	}
 
-	if err := recordCachedRunBinary(cmd.userCacheDir, resolved.url, "1.1.0", currentPath); err != nil {
-		t.Fatalf("record current cache index: %v", err)
-	}
-	if err := recordCachedRunBinary(cmd.userCacheDir, resolved.url, "1.0.0", oldPath); err != nil {
-		t.Fatalf("record old cache index: %v", err)
-	}
+	recordRunCache(t, cacheDir, resolved.url, "1.1.0", currentPath)
+	recordRunCache(t, cacheDir, resolved.url, "1.0.0", oldPath)
 
 	cmd.cmd.SetArgs([]string{"github.com/cli/cli"})
 	if err := cmd.cmd.Execute(); err != nil {
@@ -406,30 +392,25 @@ func TestRunAutomaticallyPrunesOldCacheVersionsForURL(t *testing.T) {
 		t.Fatalf("expected current cache file to remain: %v", err)
 	}
 
-	indexPath, err := runCacheIndexPath(cmd.userCacheDir)
-	if err != nil {
-		t.Fatalf("cache index path: %v", err)
-	}
-	index, err := loadRunCacheIndex(indexPath)
-	if err != nil {
-		t.Fatalf("load cache index: %v", err)
-	}
-	if _, ok := index[runCacheKey(resolved.url, "1.0.0")]; ok {
+	index := testRunCache(t, cacheDir).index[resolved.url]
+	if _, ok := index["1.0.0"]; ok {
 		t.Fatalf("expected old cache index entry to be removed")
 	}
-	if _, ok := index[runCacheKey(resolved.url, "1.1.0")]; !ok {
+	if _, ok := index["1.1.0"]; !ok {
 		t.Fatalf("expected current cache index entry to remain")
 	}
 }
 
 func TestRunDoesNotUpdateConfig(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	provider := &runTestProvider{name: "tool", version: "1.0.0", content: runnableRunScript}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
-	cmd.execCommand = helperExecCommand(t, 0, nil)
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 0, nil)
 
 	configPath := os.Getenv("BIN_CONFIG")
 	before, err := os.ReadFile(configPath)
@@ -455,13 +436,15 @@ func TestRunDoesNotUpdateConfig(t *testing.T) {
 }
 
 func TestRunReturnsChildExitCode(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 	cacheDir := t.TempDir()
 	provider := &runTestProvider{name: "tool", version: "1.0.0", content: runnableRunScript}
 	cmd := newRunCmd()
-	cmd.newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(_, _ string) (providers.Provider, error) { return provider, nil }
 	cmd.userCacheDir = func() (string, error) { return cacheDir, nil }
-	cmd.execCommand = helperExecCommand(t, 17, nil)
+	holdExecCommand(t)
+	execCommand = helperExecCommand(t, 17, nil)
 
 	cmd.cmd.SetArgs([]string{"github.com/cli/cli"})
 	err := cmd.cmd.Execute()
@@ -507,4 +490,90 @@ func TestRunHelperProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	os.Exit(code)
+}
+
+func testRunCache(t *testing.T, userCacheDir string) *runCache {
+	t.Helper()
+	cache, err := loadRunCache(filepath.Join(userCacheDir, "bin"))
+	if err != nil {
+		t.Fatalf("load run cache: %v", err)
+	}
+	return cache
+}
+
+func recordRunCache(t *testing.T, userCacheDir, url, version, path string) {
+	t.Helper()
+	cache := testRunCache(t, userCacheDir)
+	cache.record(url, version, path)
+	if err := cache.save(); err != nil {
+		t.Fatalf("save run cache: %v", err)
+	}
+}
+
+// The on-disk index maps "url|version" to a path, whatever the in-memory shape.
+func TestRunCacheIndexStaysFlatOnDisk(t *testing.T) {
+	cacheDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cacheDir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	flat := `{"https://example.test/a?x=b|c|1.0.0": "/cache/a-1.0.0", "https://example.test/tool|2.0.0": "/cache/tool-2.0.0"}`
+	if err := os.WriteFile(filepath.Join(cacheDir, "bin", "run-index.json"), []byte(flat), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cache := testRunCache(t, cacheDir)
+	if got := cache.index["https://example.test/a?x=b|c"]["1.0.0"]; got != "/cache/a-1.0.0" {
+		t.Fatalf("url containing a separator: got %q", got)
+	}
+	if got := cache.index["https://example.test/tool"]["2.0.0"]; got != "/cache/tool-2.0.0" {
+		t.Fatalf("loaded entry: got %q", got)
+	}
+
+	cache.record("https://example.test/tool", "3.0.0", "/cache/tool-3.0.0")
+	if err := cache.save(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(cacheDir, "bin", "run-index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk map[string]string
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatalf("saved index is not a flat map: %v", err)
+	}
+	if onDisk["https://example.test/tool|3.0.0"] != "/cache/tool-3.0.0" || onDisk["https://example.test/a?x=b|c|1.0.0"] != "/cache/a-1.0.0" {
+		t.Fatalf("saved index = %v", onDisk)
+	}
+}
+
+// Pruning one URL must not touch another URL that merely shares its prefix.
+func TestRunCachePruneKeepsUnrelatedURLs(t *testing.T) {
+	dir := t.TempDir()
+	other := filepath.Join(dir, "other-1.0.0")
+	stale := filepath.Join(dir, "tool-1.0.0")
+	current := filepath.Join(dir, "tool-2.0.0")
+	for _, path := range []string{other, stale, current} {
+		if err := os.WriteFile(path, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cache := &runCache{dir: dir, index: map[string]map[string]string{}}
+	cache.record("https://example.test/tool", "1.0.0", stale)
+	cache.record("https://example.test/tool", "2.0.0", current)
+	cache.record("https://example.test/tool|b", "1.0.0", other)
+
+	if err := cache.pruneOthers("https://example.test/tool", "2.0.0", current); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale version not removed: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("unrelated URL's cache file removed: %v", err)
+	}
+	if _, ok := cache.index["https://example.test/tool|b"]["1.0.0"]; !ok {
+		t.Fatal("unrelated URL's index entry removed")
+	}
 }

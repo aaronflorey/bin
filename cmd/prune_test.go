@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/aaronflorey/bin/pkg/config"
+	"github.com/aaronflorey/bin/pkg/digest"
 	"github.com/caarlos0/log"
 )
 
@@ -19,8 +20,8 @@ func TestPruneKeepsTrackedDMGExecutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestBinary(t, path)
-	if err := config.UpsertBinary(&config.Binary{
-		Path: path, RemoteName: "spotify", InstallMode: installModeSystemPackage, PackageType: "dmg", AppBundle: "Fastpotify.app",
+	if err := config.UpsertBinaries(&config.Binary{
+		Path: path, RemoteName: "spotify", InstallMode: config.InstallModeSystemPackage, PackageType: "dmg", AppBundle: "Fastpotify.app",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -70,10 +71,10 @@ func TestPrunePreservesUnsafeModifiedAndConflictingCompletions(t *testing.T) {
 				t.Helper()
 				otherPath := filepath.Join(t.TempDir(), "other-tool")
 				writeTestBinary(t, otherPath)
-				if err := config.UpsertBinary(&config.Binary{
-					Path: otherPath, InstallMode: installModeBinary,
+				if err := config.UpsertBinaries(&config.Binary{
+					Path: otherPath, InstallMode: config.InstallModeBinary,
 					CompletionOwnership: map[string]*config.CompletionOwnershipRecord{
-						"bash": {Path: destination, SHA256: completionHash([]byte("completion"))},
+						"bash": {Path: destination, SHA256: digest.Bytes([]byte("completion"))},
 					},
 				}); err != nil {
 					t.Fatal(err)

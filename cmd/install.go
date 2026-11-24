@@ -1,10 +1,14 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/aaronflorey/bin/pkg/completion"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/prompt"
 	"github.com/aaronflorey/bin/pkg/providers"
@@ -39,16 +43,8 @@ type installTarget struct {
 	path string
 }
 
-type resolvedFetchRequest struct {
-	url                string
-	requestedVersion   string
-	hasExplicitVersion bool
-	fetchOpts          providers.FetchOpts
-}
-
 func newInstallCmd() *installCmd {
 	root := &installCmd{}
-	// nolint: dupl
 	cmd := &cobra.Command{
 		Use:           "install <url> [name | path] | <url>...",
 		Aliases:       []string{"i"},
@@ -77,12 +73,12 @@ func newInstallCmd() *installCmd {
 				return err
 			}
 			if !root.opts.systemPackage {
-				if err := ensureInstallTargetsResolved(config.Get().Bins, targets, root.opts.provider); err != nil {
+				if err := ensureInstallTargetsResolved(targets, root.opts.provider); err != nil {
 					return err
 				}
 			}
 
-			if err := config.ExecuteHooks(config.GetHooks(config.PreInstall)); err != nil {
+			if err := config.RunHooks(config.PreInstall); err != nil {
 				return err
 			}
 
@@ -92,11 +88,7 @@ func newInstallCmd() *installCmd {
 				}
 			}
 
-			if err := config.ExecuteHooks(config.GetHooks(config.PostInstall)); err != nil {
-				return err
-			}
-
-			return nil
+			return config.RunHooks(config.PostInstall)
 		},
 	}
 
@@ -125,46 +117,46 @@ func selectedCompletionShell(value string, changed bool) (*string, error) {
 		disabled := ""
 		return &disabled, nil
 	}
-	if _, err := completionFilename(value, "command"); err != nil {
+	if err := completion.ValidateShell(value); err != nil {
 		return nil, fmt.Errorf("unsupported --completions %q", value)
 	}
 	return &value, nil
 }
 
-func ensureInstallTargetsResolved(bins map[string]*config.Binary, targets []installTarget, forcedProvider string) error {
+// ensureInstallTargetsResolved refuses to install over a binary whose earlier
+// publication is still awaiting recovery.
+func ensureInstallTargetsResolved(targets []installTarget, forcedProvider string) error {
+	bins, unresolved := config.Get().Bins, config.Get().UnresolvedTransactions
 	for _, target := range targets {
-		if destination, ok, err := explicitInstallDestination(target); err != nil {
-			return err
-		} else if ok {
-			for path, unresolved := range config.Get().UnresolvedTransactions {
-				if unresolved == nil || !sameInstallDestination(destination, path, unresolved.DestinationPath) {
-					continue
-				}
-				if err := config.CheckBinaryResolved(path); err != nil {
-					return err
-				}
-			}
-		}
-		request, err := resolveFetchRequest(target.url, forcedProvider, providers.FetchOpts{})
+		destination, err := explicitInstallDestination(target)
 		if err != nil {
 			return err
 		}
-		for path, binary := range bins {
-			if binary == nil || effectiveInstallMode(binary.InstallMode) != installModeBinary || binary.URL != request.url {
+		if destination != "" {
+			for path, transaction := range unresolved {
+				if sameInstallDestination(destination, path, transaction.DestinationPath) {
+					if err := config.CheckBinaryResolved(path); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		request := resolveFetchRequest(target.url, forcedProvider, providers.FetchOpts{})
+		for _, path := range slices.Sorted(maps.Keys(bins)) {
+			binary := bins[path]
+			if binary.URL != request.url || (forcedProvider != "" && binary.Provider != forcedProvider) {
 				continue
 			}
-			if forcedProvider != "" && binary.Provider != forcedProvider {
-				continue
-			}
-			if err := config.CheckBinaryResolved(path); err != nil {
+			if err := checkDirectBinaryResolved(path, binary); err != nil {
 				return err
 			}
 		}
-		for path, unresolved := range config.Get().UnresolvedTransactions {
-			if unresolved == nil || unresolved.Intended == nil || unresolved.Intended.URL != request.url {
+		for path, transaction := range unresolved {
+			if transaction.Intended == nil || transaction.Intended.URL != request.url {
 				continue
 			}
-			if forcedProvider != "" && unresolved.Intended.Provider != forcedProvider {
+			if forcedProvider != "" && transaction.Intended.Provider != forcedProvider {
 				continue
 			}
 			if err := config.CheckBinaryResolved(path); err != nil {
@@ -175,16 +167,26 @@ func ensureInstallTargetsResolved(bins map[string]*config.Binary, targets []inst
 	return nil
 }
 
-func explicitInstallDestination(target installTarget) (string, bool, error) {
+// installDestinationPath places a bare name inside the default install
+// directory; an explicit path is used as given.
+func installDestinationPath(defaultPath, requested string) string {
+	switch {
+	case requested == "":
+		return defaultPath
+	case isExplicitInstallDestination(requested):
+		return requested
+	default:
+		return filepath.Join(defaultPath, requested)
+	}
+}
+
+// explicitInstallDestination returns the absolute destination the user asked
+// for, or "" when the target names none.
+func explicitInstallDestination(target installTarget) (string, error) {
 	if target.path == "" {
-		return "", false, nil
+		return "", nil
 	}
-	path := target.path
-	if !isExplicitInstallDestination(path) {
-		path = filepath.Join(config.Get().DefaultPath, path)
-	}
-	resolved, err := absExpandedPath(path)
-	return resolved, err == nil, err
+	return absExpandedPath(installDestinationPath(config.Get().DefaultPath, target.path))
 }
 
 func sameInstallDestination(destination, configPath, transactionDestination string) bool {
@@ -192,8 +194,7 @@ func sameInstallDestination(destination, configPath, transactionDestination stri
 		if candidate == "" {
 			continue
 		}
-		expanded, err := absExpandedPath(expandTrackedBinaryPath(candidate))
-		if err == nil && expanded == destination {
+		if sameExecutablePath(config.ExpandStoredPath(candidate), destination) {
 			return true
 		}
 	}
@@ -203,64 +204,32 @@ func sameInstallDestination(destination, configPath, transactionDestination stri
 func (root *installCmd) installTarget(cmd *cobra.Command, target installTarget) error {
 	log.Debugf("Preparing install target url=%q path=%q", target.url, target.path)
 
-	resolved, err := resolveFetchRequest(target.url, root.opts.provider, providers.FetchOpts{
+	resolved := resolveFetchRequest(target.url, root.opts.provider, providers.FetchOpts{
 		All:            root.opts.all,
 		AutoSelect:     root.opts.autoSelect,
-		PackageName:    "",
 		PackageType:    root.opts.packageType,
 		NonInteractive: root.opts.nonInteractive,
 	})
+	log.Debugf("Resolved install request %q to %q (requested version=%q)", target.url, resolved.url, resolved.requestedVersion)
+
+	pinVersion, err := root.shouldPin(resolved)
 	if err != nil {
 		return err
 	}
-	log.Debugf("Resolved install request %q to %q (requested version=%q, explicit=%t)", target.url, resolved.url, resolved.requestedVersion, resolved.hasExplicitVersion)
 
-	pinVersion := root.opts.pin
-	if resolved.hasExplicitVersion && !pinVersion {
-		if root.opts.nonInteractive {
-			log.Debugf("Skipping pin prompt for %s in non-interactive mode", resolved.requestedVersion)
-		} else if prompt.IsInteractive() {
-			err := prompt.Confirm(fmt.Sprintf("Detected release URL for version %s. Do you want to pin this version?", resolved.requestedVersion))
-			if err == nil {
-				pinVersion = true
-			} else if err.Error() != "command aborted" {
-				return err
-			}
-		}
-	}
-
-	defaultPath := config.Get().DefaultPath
-	cfg := config.Get()
-
-	requestedName := target.path
-	resolvedPath := target.path
-	if root.opts.systemPackage {
-		if systemPackagePathLooksExplicit(target.path) {
-			return fmt.Errorf("--system-package does not accept filesystem paths; optional second argument must be a command name")
-		}
-		resolvedPath = ""
-	} else if resolvedPath == "" {
-		resolvedPath = defaultPath
-	} else if !isExplicitInstallDestination(resolvedPath) {
-		resolvedPath = filepath.Join(defaultPath, resolvedPath)
+	resolvedPath := ""
+	if !root.opts.systemPackage {
+		resolvedPath = installDestinationPath(config.Get().DefaultPath, target.path)
 	}
 	log.Debugf("Install target %q resolved to path %q (system-package=%t)", resolved.url, resolvedPath, root.opts.systemPackage)
 
-	prefixes := []string{resolved.fetchOpts.ReleaseTagPrefix}
-	if !resolved.hasExplicitVersion {
-		options, err := discoverInstallableReleasePrefixes(installProviderFactory, resolved.url, root.opts.provider, resolved.fetchOpts)
+	if resolved.requestedVersion == "" {
+		prefix, err := discoverReleasePrefix(resolved, root.opts.provider, root.opts.nonInteractive)
 		if err != nil {
-			log.WithError(err).Debugf("Skipping release lane discovery for %q", resolved.url)
-		} else if len(options) > 1 {
-			prefixes, err = selectReleaseTagPrefixesInteractively(options, root.opts.nonInteractive)
-			if err != nil {
-				return err
-			}
-			if len(prefixes) == 0 {
-				return fmt.Errorf("no release lanes selected")
-			}
-		} else if len(options) == 1 {
-			prefixes = []string{releaseFetchPrefix(options[0].Prefix)}
+			return err
+		}
+		if prefix != "" {
+			resolved.fetchOpts.ReleaseTagPrefix = prefix
 		}
 	}
 
@@ -268,131 +237,166 @@ func (root *installCmd) installTarget(cmd *cobra.Command, target installTarget) 
 	if cmd.Flags().Changed("min-age-days") {
 		minAgeDays = &root.opts.minAgeDays
 	}
+	request := installRequest{target: target, resolved: resolved, resolvedPath: resolvedPath, pin: pinVersion, minAgeDays: minAgeDays}
 
-	for _, prefix := range prefixes {
-		resolved.fetchOpts.ReleaseTagPrefix = prefix
-		var existing *config.Binary
-		if !root.opts.newInstall {
-			existing = existingBinaryForInstall(cfg.Bins, resolved.url, root.opts.provider, resolvedPath, prefix)
-		}
-		if existing != nil {
-			log.Debugf("Found existing managed binary for %q at %s", resolved.url, existing.Path)
-			log.Infof("Binary already exists in config (%s). Updating it instead", existing.Path)
-			strategy := lifecycleForMode(existing.InstallMode)
-			attemptFetchOpts := resolved.fetchOpts
-			requestedReleaseTagPrefix := attemptFetchOpts.ReleaseTagPrefix
-			if err := strategy.applyStoredFetch(existing, &attemptFetchOpts); err != nil {
-				return err
-			}
-			// Preserve stored asset metadata, but let an explicit release URL or a
-			// lane discovered for this install request select the release lane.
-			if strings.TrimSpace(requestedReleaseTagPrefix) != "" {
-				attemptFetchOpts.ReleaseTagPrefix = requestedReleaseTagPrefix
-			}
+	var existing *config.Binary
+	if !root.opts.newInstall {
+		existing = existingBinaryForInstall(config.Get().Bins, resolved.url, root.opts.provider, resolvedPath, resolved.fetchOpts.ReleaseTagPrefix)
+	}
+	if existing != nil {
+		return root.updateExisting(request, existing)
+	}
+	return root.installNew(request)
+}
 
-			requestedAppBundle := ""
-			if root.opts.systemPackage {
-				attemptFetchOpts.PackageName = target.path
-				logSystemPackageSelected(attemptFetchOpts.PackageType, target.path)
-				requestedAppBundle = target.path
-			}
+// installRequest is one install target after URL, destination, release lane
+// and pin decisions are made.
+type installRequest struct {
+	target       installTarget
+	resolved     *resolvedFetchRequest
+	resolvedPath string
+	pin          bool
+	minAgeDays   *int
+}
 
-			if attemptFetchOpts.SystemPackage {
-				strategy = lifecycleForMode(installModeSystemPackage)
-			}
-
-			res, err := strategy.install(InstallOpts{
-				URL:                   resolved.url,
-				Provider:              root.opts.provider,
-				Path:                  existing.Path,
-				ConfigPath:            existing.Path,
-				Force:                 true,
-				Pinned:                pinVersion,
-				MinAgeDays:            minAgeDays,
-				FetchOpts:             attemptFetchOpts,
-				ResolvePath:           strategy.resolvePath(existing),
-				AllowProviderFallback: root.opts.provider == "" && existing.Provider != "",
-				LogicalName:           existing.RemoteName,
-				AppBundle:             existing.AppBundle,
-				RequestedAppBundle:    requestedAppBundle,
-				CompletionShell:       root.opts.completionShell,
-			})
-			if err != nil {
-				log.WithError(err).Debugf("Failed to update existing install for %q", resolved.url)
-				return err
-			}
-
-			log.Infof("Done updating %s %s", res.Name, res.Version)
-			continue
-		}
-
-		modes := requestedInstallModes(root.opts.systemPackage, root.opts.preferSystemPackage, target.path)
-		var lastErr error
-		installed := false
-		for idx, mode := range modes {
-			strategy := lifecycleForMode(mode)
-			attemptFetchOpts := resolved.fetchOpts
-			if err := strategy.applyRequestFetch(requestedName, &attemptFetchOpts); err != nil {
-				return err
-			}
-			if mode == installModeSystemPackage {
-				logSystemPackageSelected(attemptFetchOpts.PackageType, requestedName)
-			}
-			requestedAppBundle := ""
-			if mode == installModeSystemPackage {
-				requestedAppBundle = requestedName
-			}
-
-			attemptPath := resolvedPath
-			if !strategy.resolvePath(nil) {
-				attemptPath = ""
-			}
-			log.Debugf("Attempting %q install for %q (path=%q, provider=%q, packageType=%q, release-prefix=%q)", mode, resolved.url, attemptPath, root.opts.provider, attemptFetchOpts.PackageType, attemptFetchOpts.ReleaseTagPrefix)
-
-			res, err := strategy.install(InstallOpts{
-				URL:                   resolved.url,
-				Provider:              root.opts.provider,
-				Path:                  attemptPath,
-				Force:                 root.opts.force,
-				Pinned:                pinVersion,
-				MinAgeDays:            minAgeDays,
-				FetchOpts:             attemptFetchOpts,
-				ResolvePath:           strategy.resolvePath(nil),
-				AllowProviderFallback: false,
-				LogicalName:           requestedLogicalName(target.path),
-				RequestedAppBundle:    requestedAppBundle,
-				CompletionShell:       root.opts.completionShell,
-			})
-			if err == nil {
-				log.Infof("Done installing %s %s", res.Name, res.Version)
-				installed = true
-				break
-			}
-			log.WithError(err).Debugf("Install mode %q failed for %q", mode, resolved.url)
-			lastErr = err
-			if idx == len(modes)-1 || !shouldFallbackInstallMode(err) {
-				return err
-			}
-			log.Warnf("Install mode %q did not yield a compatible asset for %s, trying %q", mode, resolved.url, modes[idx+1])
-		}
-		if !installed {
-			return lastErr
-		}
+// shouldPin reports whether the installed version is pinned: when --pin is
+// given, or when the user confirms pinning the version of a release URL.
+func (root *installCmd) shouldPin(resolved *resolvedFetchRequest) (bool, error) {
+	if root.opts.pin {
+		return true, nil
+	}
+	if resolved.requestedVersion == "" {
+		return false, nil
+	}
+	if root.opts.nonInteractive {
+		log.Debugf("Skipping pin prompt for %s in non-interactive mode", resolved.requestedVersion)
+		return false, nil
+	}
+	if !isPromptInteractive() {
+		return false, nil
 	}
 
+	err := confirmPrompt(fmt.Sprintf("Detected release URL for version %s. Do you want to pin this version?", resolved.requestedVersion))
+	if errors.Is(err, prompt.ErrAborted) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// discoverReleasePrefix picks the release lane to install from the lanes the
+// source publishes. It returns "" when lane discovery found nothing.
+func discoverReleasePrefix(resolved *resolvedFetchRequest, forcedProvider string, nonInteractive bool) (string, error) {
+	options, err := discoverInstallableReleasePrefixes(resolved.url, forcedProvider, resolved.fetchOpts)
+	if err != nil {
+		return "", err
+	}
+	if len(options) == 0 {
+		return "", nil
+	}
+	return selectReleasePrefix(options, nonInteractive)
+}
+
+// updateExisting reinstalls the managed binary this request resolved to.
+func (root *installCmd) updateExisting(request installRequest, existing *config.Binary) error {
+	resolved := request.resolved
+	log.Debugf("Found existing managed binary for %q at %s", resolved.url, existing.Path)
+	log.Infof("Binary already exists in config (%s). Updating it instead", existing.Path)
+
+	fetchOpts := resolved.fetchOpts
+	requestedReleaseTagPrefix := fetchOpts.ReleaseTagPrefix
+	if err := applyStoredFetch(existing, &fetchOpts); err != nil {
+		return err
+	}
+	// Preserve stored asset metadata, but let an explicit release URL or a
+	// lane discovered for this install request select the release lane.
+	if strings.TrimSpace(requestedReleaseTagPrefix) != "" {
+		fetchOpts.ReleaseTagPrefix = requestedReleaseTagPrefix
+	}
+
+	opts := storedInstallParams(existing, resolved.url, fetchOpts)
+	opts.Provider = root.opts.provider
+	opts.AllowProviderFallback = false
+	opts.Pinned = request.pin
+	opts.MinAgeDays = request.minAgeDays
+	opts.CompletionShell = root.opts.completionShell
+	if root.opts.systemPackage {
+		opts.FetchOpts.PackageName = request.target.path
+		opts.RequestedAppBundle = request.target.path
+		logSystemPackageSelected(opts.FetchOpts.PackageType, request.target.path)
+	}
+
+	res, err := reinstallStored(existing, opts)
+	if err != nil {
+		log.WithError(err).Debugf("Failed to update existing install for %q", resolved.url)
+		return err
+	}
+
+	log.Infof("Done updating %s %s", res.Name, res.Version)
 	return nil
 }
 
-func parseInstallTargets(args []string, systemPackage bool) ([]installTarget, error) {
-	if len(args) == 0 {
-		return nil, fmt.Errorf("expected at least one install target")
-	}
+// installNew installs a source that has no managed entry yet, trying each
+// install mode in order and falling back only on compatibility failures.
+func (root *installCmd) installNew(request installRequest) error {
+	target, resolved := request.target, request.resolved
+	modes := requestedInstallModes(root.opts.systemPackage, root.opts.preferSystemPackage, target.path)
+	for idx, mode := range modes {
+		strategy := lifecycleForMode(mode)
+		fetchOpts := resolved.fetchOpts
+		strategy.applyRequestFetch(target.path, &fetchOpts)
 
+		requestedAppBundle := ""
+		if mode == config.InstallModeSystemPackage {
+			logSystemPackageSelected(fetchOpts.PackageType, target.path)
+			requestedAppBundle = target.path
+		}
+
+		directBinary := mode == config.InstallModeBinary
+		attemptPath := ""
+		if directBinary {
+			attemptPath = request.resolvedPath
+		}
+		log.Debugf("Attempting %q install for %q (path=%q, provider=%q, packageType=%q, release-prefix=%q)", mode, resolved.url, attemptPath, root.opts.provider, fetchOpts.PackageType, fetchOpts.ReleaseTagPrefix)
+
+		res, err := strategy.install(installParams{
+			URL:                resolved.url,
+			Provider:           root.opts.provider,
+			Path:               attemptPath,
+			Force:              root.opts.force,
+			Pinned:             request.pin,
+			MinAgeDays:         request.minAgeDays,
+			FetchOpts:          fetchOpts,
+			ResolvePath:        directBinary,
+			LogicalName:        requestedLogicalName(target.path),
+			RequestedAppBundle: requestedAppBundle,
+			CompletionShell:    root.opts.completionShell,
+		})
+		if err == nil {
+			log.Infof("Done installing %s %s", res.Name, res.Version)
+			return nil
+		}
+		log.WithError(err).Debugf("Install mode %q failed for %q", mode, resolved.url)
+		if idx == len(modes)-1 || !isCompatibilityError(err) {
+			return err
+		}
+		log.Warnf("Install mode %q did not yield a compatible asset for %s, trying %q", mode, resolved.url, modes[idx+1])
+	}
+	return nil
+}
+
+func requestedLogicalName(requestedPath string) string {
+	if requestedPath == "" {
+		return ""
+	}
+	return filepath.Base(requestedPath)
+}
+
+func parseInstallTargets(args []string, systemPackage bool) ([]installTarget, error) {
 	if len(args) == 1 {
 		return []installTarget{{url: args[0]}}, nil
 	}
 
-	if len(args) == 2 && !looksLikeInstallURL(args[1]) {
+	if len(args) == 2 && !providers.LooksLikeURL(args[1]) {
 		if systemPackage && systemPackagePathLooksExplicit(args[1]) {
 			return nil, fmt.Errorf("--system-package does not accept filesystem paths; optional second argument must be a command name")
 		}
@@ -401,7 +405,7 @@ func parseInstallTargets(args []string, systemPackage bool) ([]installTarget, er
 
 	targets := make([]installTarget, 0, len(args))
 	for _, arg := range args {
-		if !looksLikeInstallURL(arg) {
+		if !providers.LooksLikeURL(arg) {
 			return nil, fmt.Errorf("when installing multiple binaries, all arguments must be URLs; got %q", arg)
 		}
 		targets = append(targets, installTarget{url: arg})
@@ -410,13 +414,9 @@ func parseInstallTargets(args []string, systemPackage bool) ([]installTarget, er
 	return targets, nil
 }
 
-func looksLikeInstallURL(input string) bool {
-	return looksLikeUpdateURL(input)
-}
-
 func existingBinaryForInstall(bins map[string]*config.Binary, normalizedURL, forcedProvider, requestedPath, requestedReleaseTagPrefix string) *config.Binary {
 	if requestedPath != "" {
-		if b, ok := existingConfigBinary(InstallOpts{Path: requestedPath}); ok {
+		if b := managedBinaryAt(bins, requestedPath); b != nil {
 			return b
 		}
 	}
@@ -429,7 +429,7 @@ func existingBinaryForInstall(bins map[string]*config.Binary, normalizedURL, for
 		if forcedProvider != "" && b.Provider != forcedProvider {
 			continue
 		}
-		effectiveStoredPrefix := providers.EffectiveReleaseTagPrefix(b.Version, b.ReleaseTagPrefix)
+		effectiveStoredPrefix := storedLane(b)
 		if strings.TrimSpace(requestedReleaseTagPrefix) != strings.TrimSpace(effectiveStoredPrefix) {
 			continue
 		}
@@ -440,23 +440,4 @@ func existingBinaryForInstall(bins map[string]*config.Binary, normalizedURL, for
 	}
 
 	return matched
-}
-
-func resolveFetchRequest(rawURL, forcedProvider string, fetchOpts providers.FetchOpts) (*resolvedFetchRequest, error) {
-	normalizedURL, requestedVersion, hasExplicitVersion, err := providers.NormalizeGitHubURL(rawURL, forcedProvider)
-	if err != nil {
-		return nil, err
-	}
-
-	if requestedVersion != "" {
-		fetchOpts.Version = requestedVersion
-		fetchOpts.ReleaseTagPrefix = releaseFetchPrefix(providers.ReleaseTagPrefix(requestedVersion))
-	}
-
-	return &resolvedFetchRequest{
-		url:                normalizedURL,
-		requestedVersion:   requestedVersion,
-		hasExplicitVersion: hasExplicitVersion,
-		fetchOpts:          fetchOpts,
-	}, nil
 }

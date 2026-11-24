@@ -114,7 +114,7 @@ func TestHashiCorpFetchPreservesApplicableSidecarParseFailure(t *testing.T) {
 func assertChecksumFailure(t *testing.T, err error, want checksumFailureReason) {
 	t.Helper()
 	var integrityErr *checksumIntegrityError
-	if !errors.As(err, &integrityErr) || integrityErr.State != checksumFailed || integrityErr.Reason != want {
+	if !errors.As(err, &integrityErr) || integrityErr.Reason != want {
 		t.Fatalf("integrity error = %v, want failed %s", err, want)
 	}
 }

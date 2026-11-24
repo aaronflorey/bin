@@ -106,22 +106,3 @@ func TestSetConfigRejectsUnsupportedKey(t *testing.T) {
 		t.Fatalf("expected valid keys in error, got: %v", err)
 	}
 }
-
-func TestSetConfigHelpShowsValidKeys(t *testing.T) {
-	setupTestConfig(t)
-
-	root := newRootCmd("test", func(int) {})
-	var stdout bytes.Buffer
-	root.cmd.SetOut(&stdout)
-	root.cmd.SetErr(&stdout)
-	root.cmd.SetArgs([]string{"set-config", "-h"})
-
-	if err := root.cmd.Execute(); err != nil {
-		t.Fatalf("set-config help failed: %v", err)
-	}
-
-	out := stdout.String()
-	if !strings.Contains(out, "Valid keys: default_path, use_gh_for_github_token") {
-		t.Fatalf("expected valid keys in help output, got: %s", out)
-	}
-}

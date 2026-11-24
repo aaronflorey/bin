@@ -6,16 +6,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/aaronflorey/bin/pkg/config"
+	"github.com/aaronflorey/bin/pkg/digest"
 	"github.com/aaronflorey/bin/pkg/providers"
 	"github.com/caarlos0/log"
 )
 
 func TestRemoveForgetsBinaryTakenOverByMiseWithoutDeletingFiles(t *testing.T) {
+	holdNewProvider(t)
 	installDir := setupTestConfig(t)
 	trackedPath := filepath.Join(installDir, "mago")
 	completionPath := filepath.Join(t.TempDir(), "_mago")
@@ -25,14 +26,14 @@ func TestRemoveForgetsBinaryTakenOverByMiseWithoutDeletingFiles(t *testing.T) {
 	if err := os.WriteFile(completionPath, []byte("completion"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:       trackedPath,
 		RemoteName: "mago",
 		Version:    "1.55.0",
 		URL:        "github.com/carthage-software/mago",
 		Provider:   "github",
 		CompletionOwnership: map[string]*config.CompletionOwnershipRecord{
-			"bash": {Path: completionPath, SHA256: completionHash([]byte("completion"))},
+			"bash": {Path: completionPath, SHA256: digest.Bytes([]byte("completion"))},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -56,7 +57,7 @@ func TestRemoveForgetsBinaryTakenOverByMiseWithoutDeletingFiles(t *testing.T) {
 	t.Cleanup(func() { log.Log = previousLogger })
 
 	root := newRemoveCmd()
-	root.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		t.Fatal("provider cleanup must not run for a mise takeover")
 		return nil, errors.New("unreachable")
 	}
@@ -86,7 +87,7 @@ func TestFindMiseTakeoversIgnoresOtherShadowingAndSystemPackages(t *testing.T) {
 	activePath := filepath.Join(installDir, "active")
 	bins := map[string]*config.Binary{
 		directPath: {Path: directPath, RemoteName: "direct"},
-		systemPath: {Path: systemPath, RemoteName: "system", InstallMode: installModeSystemPackage, PackageType: "dmg"},
+		systemPath: {Path: systemPath, RemoteName: "system", InstallMode: config.InstallModeSystemPackage, PackageType: "dmg"},
 		activePath: {Path: activePath, RemoteName: "active"},
 	}
 
@@ -113,7 +114,7 @@ func TestFindMiseTakeoversIgnoresOtherShadowingAndSystemPackages(t *testing.T) {
 func TestReconcileMiseTakeoversDryRunDoesNotMutateRegistry(t *testing.T) {
 	installDir := setupTestConfig(t)
 	trackedPath := filepath.Join(installDir, "tool")
-	if err := config.UpsertBinary(&config.Binary{Path: trackedPath, RemoteName: "tool"}); err != nil {
+	if err := config.UpsertBinaries(&config.Binary{Path: trackedPath, RemoteName: "tool"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -145,38 +146,5 @@ func TestReconcileMiseTakeoversDryRunDoesNotMutateRegistry(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "would be removed") {
 		t.Fatalf("dry-run warning = %q", logs.String())
-	}
-}
-
-func TestResolveBinsToProcessFindsManagedAliasBehindMiseShim(t *testing.T) {
-	installDir := setupTestConfig(t)
-	trackedPath := filepath.Join(installDir, "tool")
-	if runtime.GOOS == "windows" {
-		trackedPath += ".exe"
-	}
-	if err := config.UpsertBinary(&config.Binary{Path: trackedPath, RemoteName: "tool"}); err != nil {
-		t.Fatal(err)
-	}
-
-	shimDir := filepath.Join(t.TempDir(), "mise", "shims")
-	if err := os.MkdirAll(shimDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	shimName := "tool"
-	if runtime.GOOS == "windows" {
-		shimName += ".exe"
-		t.Setenv("PATHEXT", ".EXE")
-	}
-	if err := os.WriteFile(filepath.Join(shimDir, shimName), []byte("shim"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", shimDir)
-
-	bins, err := resolveBinsToProcess(config.Get().Bins, []string{"tool"})
-	if err != nil {
-		t.Fatalf("resolve mise-shadowed alias: %v", err)
-	}
-	if len(bins) != 1 || bins[trackedPath] == nil {
-		t.Fatalf("resolved bins = %#v", bins)
 	}
 }

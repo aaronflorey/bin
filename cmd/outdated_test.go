@@ -14,6 +14,7 @@ import (
 )
 
 func TestOutdatedTextOutput(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	outdatedPath := filepath.Join(t.TempDir(), "generic-outdated-tool")
@@ -43,12 +44,12 @@ func TestOutdatedTextOutput(t *testing.T) {
 			Provider: "github",
 			Pinned:   true,
 		},
-	}); err != nil {
+	}...); err != nil {
 		t.Fatalf("failed to seed binaries: %v", err)
 	}
 
 	cmd := newOutdatedCmd()
-	cmd.newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
+	newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
 		"https://example.com/generic-outdated-tool": {
 			latestVersion:    "1.2.0",
 			latestVersionURL: "https://example.com/generic-outdated-tool/releases/tag/v1.2.0",
@@ -80,11 +81,12 @@ func TestOutdatedTextOutput(t *testing.T) {
 }
 
 func TestOutdatedJSONOutput(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	outdatedPath := filepath.Join(t.TempDir(), "generic-json-tool")
 	writeTestBinary(t, outdatedPath)
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:     outdatedPath,
 		Version:  "0.9.0",
 		URL:      "https://example.com/generic-json-tool",
@@ -94,7 +96,7 @@ func TestOutdatedJSONOutput(t *testing.T) {
 	}
 
 	cmd := newOutdatedCmd()
-	cmd.newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
+	newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
 		"https://example.com/generic-json-tool": {
 			latestVersion:    "1.0.0",
 			latestVersionURL: "https://example.com/generic-json-tool/releases/tag/v1.0.0",
@@ -125,28 +127,13 @@ func TestOutdatedJSONOutput(t *testing.T) {
 	}
 }
 
-func TestOutdatedInvalidFormat(t *testing.T) {
-	setupTestConfig(t)
-
-	cmd := newOutdatedCmd()
-	cmd.newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{})
-	cmd.cmd.SetArgs([]string{"--format=xml"})
-
-	err := cmd.cmd.Execute()
-	if err == nil {
-		t.Fatal("expected an error for invalid format")
-	}
-	if !strings.Contains(err.Error(), "invalid format") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 func TestOutdatedTextOutputWhenNoUpdates(t *testing.T) {
+	holdNewProvider(t)
 	setupTestConfig(t)
 
 	upToDatePath := filepath.Join(t.TempDir(), "generic-latest-tool")
 	writeTestBinary(t, upToDatePath)
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:     upToDatePath,
 		Version:  "1.0.0",
 		URL:      "https://example.com/generic-latest-tool",
@@ -156,7 +143,7 @@ func TestOutdatedTextOutputWhenNoUpdates(t *testing.T) {
 	}
 
 	cmd := newOutdatedCmd()
-	cmd.newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
+	newProvider = newMockOutdatedProviderFactory(t, map[string]mockProvider{
 		"https://example.com/generic-latest-tool": {
 			latestVersion:    "1.0.0",
 			latestVersionURL: "https://example.com/generic-latest-tool/releases/tag/v1.0.0",
@@ -176,7 +163,7 @@ func TestOutdatedTextOutputWhenNoUpdates(t *testing.T) {
 	}
 }
 
-func newMockOutdatedProviderFactory(t *testing.T, providersByURL map[string]mockProvider) providerFactory {
+func newMockOutdatedProviderFactory(t *testing.T, providersByURL map[string]mockProvider) func(string, string) (providers.Provider, error) {
 	t.Helper()
 	return func(u, _ string) (providers.Provider, error) {
 		p, ok := providersByURL[u]

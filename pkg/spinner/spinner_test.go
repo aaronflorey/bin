@@ -1,25 +1,50 @@
 package spinner
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
-type fdTestWriter struct{}
-
-func (fdTestWriter) Write(p []byte) (int, error) {
-	return len(p), nil
+func track(t *testing.T) *spinner {
+	t.Helper()
+	s := &spinner{running: true, done: make(chan struct{})}
+	manager.mu.Lock()
+	manager.current = s
+	manager.mu.Unlock()
+	t.Cleanup(Stop)
+	return s
 }
 
-func (fdTestWriter) Fd() uintptr {
-	return 42
-}
+func TestWriterStopsSpinnerBeforeWriting(t *testing.T) {
+	s := track(t)
 
-func TestWriterPreservesFd(t *testing.T) {
-	wrapped := Writer(fdTestWriter{})
-	fdWriter, ok := wrapped.(interface{ Fd() uintptr })
-	if !ok {
-		t.Fatal("expected wrapped writer to expose Fd")
+	var out bytes.Buffer
+	if _, err := Writer(&out).Write([]byte("hello")); err != nil {
+		t.Fatal(err)
 	}
 
-	if got := fdWriter.Fd(); got != 42 {
-		t.Fatalf("expected fd 42, got %d", got)
+	if out.String() != "hello" {
+		t.Fatalf("written = %q, want hello", out.String())
+	}
+	if s.running {
+		t.Fatal("spinner kept running after a write")
+	}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	if manager.current != nil {
+		t.Fatal("manager still tracks the stopped spinner")
+	}
+}
+
+func TestPauseHidesSpinnerUntilResumed(t *testing.T) {
+	s := track(t)
+
+	resume := Pause()
+	if !s.paused {
+		t.Fatal("spinner not paused")
+	}
+	resume()
+	if s.paused {
+		t.Fatal("spinner still paused after resume")
 	}
 }

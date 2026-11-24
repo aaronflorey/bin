@@ -38,7 +38,7 @@ func (p *browseHistoryTestProvider) GetID() string {
 
 func (p *browseHistoryTestProvider) ListReleases(limit int) ([]*providers.ReleaseInfo, error) {
 	p.limit = limit
-	return p.releases, p.err
+	return p.releases[:min(limit, len(p.releases))], p.err
 }
 
 func runBrowseCommand(t *testing.T, browse *browseCmd, args ...string) (string, error) {
@@ -67,21 +67,22 @@ func browseOtherPlatformAsset(version string) string {
 }
 
 func TestBrowseListsOnlyMetadataCompatibleAssetsWithoutFetching(t *testing.T) {
+	holdNewProvider(t)
 	provider := &browseHistoryTestProvider{releases: []*providers.ReleaseInfo{
 		browseRelease("v1.2.3", "https://github.com/acme/tool/releases/tag/v1.2.3",
 			browsePlatformAsset("1.2.3"), "tool_1.2.3.sha256", browseOtherPlatformAsset("1.2.3")),
 	}}
 	browse := newBrowseCmd()
-	browse.newProvider = func(gotURL, gotProvider string) (providers.Provider, error) {
+	newProvider = func(gotURL, gotProvider string) (providers.Provider, error) {
 		if gotURL != "github.com/acme/tool" || gotProvider != "" {
 			t.Fatalf("provider factory got %q, %q", gotURL, gotProvider)
 		}
 		return provider, nil
 	}
 	browse.isInteractive = func(io.Writer) bool { return false }
-	browse.selectRelease = func(string, []fmt.Stringer) (interface{}, error) {
+	browse.selectRelease = func(string, []string) (int, error) {
 		t.Fatal("browse prompted without an interactive terminal")
-		return nil, nil
+		return 0, nil
 	}
 
 	output, err := runBrowseCommand(t, browse, "https://github.com/acme/tool")
@@ -109,6 +110,7 @@ func TestBrowseListsOnlyMetadataCompatibleAssetsWithoutFetching(t *testing.T) {
 }
 
 func TestBrowseInteractiveSelectionAndNonInteractiveListing(t *testing.T) {
+	holdNewProvider(t)
 	releases := []*providers.ReleaseInfo{
 		browseRelease("v1.0.0", "https://github.com/acme/tool/releases/tag/v1.0.0", browsePlatformAsset("1.0.0")),
 		browseRelease("v2.0.0", "https://github.com/acme/tool/releases/tag/v2.0.0", browsePlatformAsset("2.0.0")),
@@ -116,17 +118,17 @@ func TestBrowseInteractiveSelectionAndNonInteractiveListing(t *testing.T) {
 
 	t.Run("interactive choice shows selected release", func(t *testing.T) {
 		browse := newBrowseCmd()
-		browse.newProvider = func(string, string) (providers.Provider, error) {
+		newProvider = func(string, string) (providers.Provider, error) {
 			return &browseHistoryTestProvider{releases: releases}, nil
 		}
 		browse.isInteractive = func(io.Writer) bool { return true }
 		prompted := false
-		browse.selectRelease = func(message string, choices []fmt.Stringer) (interface{}, error) {
+		browse.selectRelease = func(message string, choices []string) (int, error) {
 			prompted = true
-			if message != "Select a release to browse:" || len(choices) != 2 || choices[1].String() != "v2.0.0" {
+			if message != "Select a release to browse:" || len(choices) != 2 || choices[1] != "v2.0.0" {
 				t.Fatalf("release prompt = %q, choices = %v", message, choices)
 			}
-			return choices[1], nil
+			return 1, nil
 		}
 		output, err := runBrowseCommand(t, browse, "github.com/acme/tool")
 		if err != nil {
@@ -139,13 +141,13 @@ func TestBrowseInteractiveSelectionAndNonInteractiveListing(t *testing.T) {
 
 	t.Run("explicit non-interactive flag lists all recent releases", func(t *testing.T) {
 		browse := newBrowseCmd()
-		browse.newProvider = func(string, string) (providers.Provider, error) {
+		newProvider = func(string, string) (providers.Provider, error) {
 			return &browseHistoryTestProvider{releases: releases}, nil
 		}
 		browse.isInteractive = func(io.Writer) bool { return true }
-		browse.selectRelease = func(string, []fmt.Stringer) (interface{}, error) {
+		browse.selectRelease = func(string, []string) (int, error) {
 			t.Fatal("--non-interactive invoked the selector")
-			return nil, nil
+			return 0, nil
 		}
 		output, err := runBrowseCommand(t, browse, "--non-interactive", "github.com/acme/tool")
 		if err != nil {
@@ -158,16 +160,17 @@ func TestBrowseInteractiveSelectionAndNonInteractiveListing(t *testing.T) {
 }
 
 func TestBrowseRedirectedOutputDoesNotPrompt(t *testing.T) {
+	holdNewProvider(t)
 	browse := newBrowseCmd()
-	browse.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return &browseHistoryTestProvider{releases: []*providers.ReleaseInfo{
 			browseRelease("v1.0", "https://github.com/acme/tool/releases/tag/v1.0"),
 		}}, nil
 	}
 	browse.isInteractive = browseOutputIsInteractive
-	browse.selectRelease = func(string, []fmt.Stringer) (interface{}, error) {
+	browse.selectRelease = func(string, []string) (int, error) {
 		t.Fatal("redirected output invoked the selector")
-		return nil, nil
+		return 0, nil
 	}
 
 	if _, err := runBrowseCommand(t, browse, "github.com/acme/tool"); err != nil {
@@ -176,22 +179,23 @@ func TestBrowseRedirectedOutputDoesNotPrompt(t *testing.T) {
 }
 
 func TestBrowseSelectsRequestedReleaseFromBoundedHistory(t *testing.T) {
+	holdNewProvider(t)
 	provider := &browseHistoryTestProvider{}
 	for i := 0; i < browseReleaseHistoryLimit+1; i++ {
 		version := fmt.Sprintf("v%02d", i)
 		provider.releases = append(provider.releases, browseRelease(version, "https://github.com/acme/tool/releases/tag/"+version))
 	}
 	browse := newBrowseCmd()
-	browse.newProvider = func(gotURL, _ string) (providers.Provider, error) {
+	newProvider = func(gotURL, _ string) (providers.Provider, error) {
 		if gotURL != "github.com/acme/tool" {
 			t.Fatalf("normalized provider URL = %q", gotURL)
 		}
 		return provider, nil
 	}
 	browse.isInteractive = func(io.Writer) bool { return true }
-	browse.selectRelease = func(string, []fmt.Stringer) (interface{}, error) {
+	browse.selectRelease = func(string, []string) (int, error) {
 		t.Fatal("explicit tag prompted for a release")
-		return nil, nil
+		return 0, nil
 	}
 
 	output, err := runBrowseCommand(t, browse, "--version", "v03", "github.com/acme/tool")
@@ -207,13 +211,14 @@ func TestBrowseSelectsRequestedReleaseFromBoundedHistory(t *testing.T) {
 }
 
 func TestBrowseRejectsRequestedTagOutsideRecentHistory(t *testing.T) {
+	holdNewProvider(t)
 	provider := &browseHistoryTestProvider{}
 	for i := 0; i < browseReleaseHistoryLimit+1; i++ {
 		version := fmt.Sprintf("v%02d", i)
 		provider.releases = append(provider.releases, browseRelease(version, "https://github.com/acme/tool/releases/tag/"+version))
 	}
 	browse := newBrowseCmd()
-	browse.newProvider = func(string, string) (providers.Provider, error) { return provider, nil }
+	newProvider = func(string, string) (providers.Provider, error) { return provider, nil }
 
 	_, err := runBrowseCommand(t, browse, "--version", "v20", "github.com/acme/tool")
 	if err == nil || !strings.Contains(err.Error(), "most recent 20 releases") {
@@ -222,6 +227,7 @@ func TestBrowseRejectsRequestedTagOutsideRecentHistory(t *testing.T) {
 }
 
 func TestBrowseUsesExplicitReleaseURLTagAndErrorsWhenAbsent(t *testing.T) {
+	holdNewProvider(t)
 	for _, tc := range []struct {
 		name     string
 		versions []string
@@ -237,16 +243,16 @@ func TestBrowseUsesExplicitReleaseURLTagAndErrorsWhenAbsent(t *testing.T) {
 					"https://github.com/acme/tool/releases/tag/"+version, browsePlatformAsset(strings.TrimPrefix(version, "v"))))
 			}
 			browse := newBrowseCmd()
-			browse.newProvider = func(gotURL, _ string) (providers.Provider, error) {
+			newProvider = func(gotURL, _ string) (providers.Provider, error) {
 				if gotURL != "github.com/acme/tool" {
 					t.Fatalf("normalized provider URL = %q", gotURL)
 				}
 				return provider, nil
 			}
 			browse.isInteractive = func(io.Writer) bool { return true }
-			browse.selectRelease = func(string, []fmt.Stringer) (interface{}, error) {
+			browse.selectRelease = func(string, []string) (int, error) {
 				t.Fatal("release URL tag prompted for a selection")
-				return nil, nil
+				return 0, nil
 			}
 			output, err := runBrowseCommand(t, browse, "https://github.com/acme/tool/releases/tag/v2.0")
 			if tc.wantErr != "" {
@@ -263,6 +269,7 @@ func TestBrowseUsesExplicitReleaseURLTagAndErrorsWhenAbsent(t *testing.T) {
 }
 
 func TestBrowseUsesExplicitGitLabAndCodebergReleaseTags(t *testing.T) {
+	holdNewProvider(t)
 	for _, tc := range []struct {
 		providerID string
 		source     string
@@ -279,16 +286,16 @@ func TestBrowseUsesExplicitGitLabAndCodebergReleaseTags(t *testing.T) {
 				},
 			}
 			browse := newBrowseCmd()
-			browse.newProvider = func(gotURL, _ string) (providers.Provider, error) {
+			newProvider = func(gotURL, _ string) (providers.Provider, error) {
 				if gotURL != tc.source {
 					t.Fatalf("provider URL = %q, want original URL %q", gotURL, tc.source)
 				}
 				return provider, nil
 			}
 			browse.isInteractive = func(io.Writer) bool { return true }
-			browse.selectRelease = func(string, []fmt.Stringer) (interface{}, error) {
+			browse.selectRelease = func(string, []string) (int, error) {
 				t.Fatal("explicit provider release URL prompted for a selection")
-				return nil, nil
+				return 0, nil
 			}
 
 			output, err := runBrowseCommand(t, browse, tc.source)
@@ -300,6 +307,7 @@ func TestBrowseUsesExplicitGitLabAndCodebergReleaseTags(t *testing.T) {
 }
 
 func TestBrowseForcedGitLabGuidancePreservesProviderAndUsesInstallableReleaseURL(t *testing.T) {
+	holdNewProvider(t)
 	source := "https://example.com/acme/tool?source=private"
 	asset := browsePlatformAsset("1.2.3")
 	for _, metadataURL := range []string{
@@ -314,7 +322,7 @@ func TestBrowseForcedGitLabGuidancePreservesProviderAndUsesInstallableReleaseURL
 				},
 			}
 			browse := newBrowseCmd()
-			browse.newProvider = func(gotURL, gotProvider string) (providers.Provider, error) {
+			newProvider = func(gotURL, gotProvider string) (providers.Provider, error) {
 				if gotURL != source || gotProvider != "gitlab" {
 					t.Fatalf("provider factory got %q, %q; want %q, gitlab", gotURL, gotProvider, source)
 				}
@@ -332,10 +340,7 @@ func TestBrowseForcedGitLabGuidancePreservesProviderAndUsesInstallableReleaseURL
 				t.Fatalf("browse guidance did not retain provider and exact release URL: %s", output)
 			}
 
-			resolved, err := resolveFetchRequest(installURL, "gitlab", providers.FetchOpts{})
-			if err != nil {
-				t.Fatalf("resolve generated install URL: %v", err)
-			}
+			resolved := resolveFetchRequest(installURL, "gitlab", providers.FetchOpts{})
 			if resolved.url != installURL {
 				t.Fatalf("generated install URL normalized to %q, want %q", resolved.url, installURL)
 			}
@@ -351,10 +356,11 @@ func TestBrowseForcedGitLabGuidancePreservesProviderAndUsesInstallableReleaseURL
 }
 
 func TestBrowseQuotesRemoteMetadataInInstallGuidance(t *testing.T) {
+	holdNewProvider(t)
 	asset := "tool'safe_1.2.3_" + runtime.GOOS + "_" + runtime.GOARCH + ".tar.gz"
 	releaseURL := "https://github.com/acme/tool/releases/tag/v1.2.3'$(touch nope)?token=abc%2Fdef&variant=nightly"
 	browse := newBrowseCmd()
-	browse.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return &browseHistoryTestProvider{releases: []*providers.ReleaseInfo{
 			browseRelease("v1.2.3'$(echo unsafe)", releaseURL, asset),
 		}}, nil
@@ -374,6 +380,7 @@ func TestBrowseQuotesRemoteMetadataInInstallGuidance(t *testing.T) {
 }
 
 func TestBrowseRejectsEffectfulAndUnsupportedSources(t *testing.T) {
+	holdNewProvider(t)
 	for _, tc := range []struct {
 		name, source, provider, wantError string
 	}{
@@ -385,7 +392,7 @@ func TestBrowseRejectsEffectfulAndUnsupportedSources(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			browse := newBrowseCmd()
 			called := false
-			browse.newProvider = func(string, string) (providers.Provider, error) {
+			newProvider = func(string, string) (providers.Provider, error) {
 				called = true
 				if tc.provider == "generic" {
 					return fetchBinaryTestProvider{id: "generic"}, nil
@@ -413,9 +420,10 @@ func TestBrowseRejectsEffectfulAndUnsupportedSources(t *testing.T) {
 }
 
 func TestBrowseSurfacesProviderHistoryErrors(t *testing.T) {
+	holdNewProvider(t)
 	want := errors.New("provider API failed")
 	browse := newBrowseCmd()
-	browse.newProvider = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return &browseHistoryTestProvider{err: want}, nil
 	}
 	_, err := runBrowseCommand(t, browse, "github.com/acme/tool")

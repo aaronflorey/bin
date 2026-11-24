@@ -10,14 +10,15 @@ import (
 )
 
 type searchCmd struct {
-	cmd                *cobra.Command
-	searchRepositories func(string) ([]providers.GitHubRepository, error)
+	cmd *cobra.Command
 }
 
+// searchGitHubRepositories is a package variable so tests can reach it
+// through the root command, which constructs search itself.
 var searchGitHubRepositories = providers.SearchGitHubRepositories
 
 func newSearchCmd() *searchCmd {
-	root := &searchCmd{searchRepositories: searchGitHubRepositories}
+	root := &searchCmd{}
 	cmd := &cobra.Command{
 		Use:           "search <query>...",
 		Short:         "Search GitHub repositories",
@@ -29,12 +30,13 @@ func newSearchCmd() *searchCmd {
 	}
 
 	root.cmd = cmd
+	markReadOnly(cmd)
 	return root
 }
 
 func (root *searchCmd) run(cmd *cobra.Command, args []string) error {
 	query := strings.Join(args, " ")
-	repositories, err := root.searchRepositories(query)
+	repositories, err := searchGitHubRepositories(query)
 	if err != nil {
 		return err
 	}

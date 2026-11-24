@@ -9,33 +9,31 @@ import (
 )
 
 func TestDeltaArtifactsNeverBecomeCandidates(t *testing.T) {
-	originalResolver := resolver
-	defer func() { resolver = originalResolver }()
-	resolver = testLinuxAMDResolver
+	useHost(t, testLinuxAMD)
 
 	for _, suffix := range []string{".bsdiff", ".bspatch", ".patch", ".diff", ".delta", ".zsync", ".bsdiff.gz", ".patch.xz", ".delta.bz2", ".zsync.zst"} {
 		name := "deno-x86_64-unknown-linux-gnu.from-2.9.4" + suffix
 		if !IsKnownNonRunnableName(name) {
 			t.Fatalf("%q was not classified as non-runnable", name)
 		}
-		if _, err := NewFilter(&FilterOpts{}).FilterAssets("deno", []*Asset{{Name: name}}, ""); !errors.Is(err, ErrNoCompatibleFiles) {
+		if _, err := NewFilter(&FilterOpts{}).FilterAssets("deno", []*Asset{{Name: name}}); !errors.Is(err, ErrNoCompatibleFiles) {
 			t.Fatalf("FilterAssets(%q) error = %v, want ErrNoCompatibleFiles", name, err)
 		}
 	}
 
 	archive := &Asset{Name: "deno-x86_64-unknown-linux-gnu.zip"}
 	delta := &Asset{Name: "deno-x86_64-unknown-linux-gnu.from-2.9.4.bsdiff"}
-	got, err := NewFilter(&FilterOpts{}).FilterAssets("deno", []*Asset{archive, delta}, "")
+	got, err := NewFilter(&FilterOpts{}).FilterAssets("deno", []*Asset{archive, delta})
 	if err != nil {
 		t.Fatalf("FilterAssets() error = %v", err)
 	}
 	if got.Name != archive.Name {
 		t.Fatalf("selected %q, want archive %q", got.Name, archive.Name)
 	}
-	if got := NewFilter(&FilterOpts{SkipScoring: true}).CompatibleAssets([]*Asset{delta}, ""); len(got) != 0 {
+	if got := NewFilter(&FilterOpts{SkipScoring: true}).CompatibleAssets([]*Asset{delta}); len(got) != 0 {
 		t.Fatalf("CompatibleAssets returned delta candidate: %+v", got)
 	}
-	if _, err := NewFilter(&FilterOpts{}).FilterAssets("deno", []*Asset{archive, delta}, delta.Name); err == nil {
+	if _, err := NewFilter(&FilterOpts{AutoSelect: delta.Name}).FilterAssets("deno", []*Asset{archive, delta}); err == nil {
 		t.Fatal("expected explicitly selected delta to be rejected")
 	}
 }

@@ -1,15 +1,13 @@
 package cmd
 
 import (
-	"errors"
+	"maps"
 	"os"
-	"path/filepath"
-	"strings"
+	"slices"
 
-	"github.com/aaronflorey/bin/pkg/assets"
 	"github.com/aaronflorey/bin/pkg/config"
+	"github.com/aaronflorey/bin/pkg/digest"
 	"github.com/aaronflorey/bin/pkg/providers"
-	"github.com/aaronflorey/bin/pkg/systempackage"
 	"github.com/caarlos0/log"
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
@@ -21,7 +19,6 @@ type ensureCmd struct {
 
 func newEnsureCmd() *ensureCmd {
 	root := &ensureCmd{}
-	// nolint: dupl
 	cmd := &cobra.Command{
 		Use:           "ensure [binary_path]...",
 		Aliases:       []string{"e"},
@@ -39,8 +36,7 @@ func newEnsureCmd() *ensureCmd {
 }
 
 func runEnsure(args []string) error {
-	cfg := config.Get()
-	binsToProcess, err := resolveBinsToProcess(cfg.Bins, args)
+	binsToProcess, err := resolveBinsToProcess(config.Get().Bins, args)
 	if err != nil {
 		return err
 	}
@@ -55,80 +51,48 @@ func runEnsure(args []string) error {
 		return err
 	}
 
-	for _, binCfg := range binsToProcess {
-		ep := expandTrackedBinaryPath(binCfg.Path)
-		installMode := effectiveInstallMode(binCfg.InstallMode)
-		strategy := lifecycleForMode(installMode)
-		if ep == "" && installMode == installModeSystemPackage && systempackage.NormalizeType(binCfg.PackageType) == "dmg" && binCfg.AppBundle != "" {
-			if resolvedPath, err := resolveAppBundleExecutable(filepath.Join(applicationsDir, binCfg.AppBundle)); err == nil {
-				ep = resolvedPath
-			}
-		}
-		_, statErr := os.Stat(ep)
-
-		if statErr == nil {
-			if installMode == installModeBinary {
-				if err := validateStoredBinaryForReuse(binCfg); err != nil {
-					return err
-				}
-			}
-			hash, err := hashFile(ep)
-			if err != nil {
-				return err
-			}
-
-			if hash == binCfg.Hash {
-				continue
-			}
-
-			log.Infof("%s hash does not match with config's, re-installing", ep)
-
-		} else if !os.IsNotExist(statErr) {
-			return statErr
-		}
-
-		fetchOpts := providers.FetchOpts{
-			Version: binCfg.Version,
-		}
-		if err := strategy.applyStoredFetch(binCfg, &fetchOpts); err != nil {
+	for _, path := range slices.Sorted(maps.Keys(binsToProcess)) {
+		if err := ensureBinary(binsToProcess[path]); err != nil {
 			return err
 		}
-
-		opts := InstallOpts{
-			URL:                   binCfg.URL,
-			Provider:              binCfg.Provider,
-			Path:                  ep,
-			Force:                 true,
-			FetchOpts:             fetchOpts,
-			ResolvePath:           strategy.resolvePath(binCfg),
-			ConfigPath:            binCfg.Path,
-			AllowProviderFallback: binCfg.Provider != "",
-			LogicalName:           binCfg.RemoteName,
-			AppBundle:             binCfg.AppBundle,
-		}
-		res, err := strategy.install(opts)
-		if err != nil && installMode == installModeBinary && fetchOpts.SelectionIntent == nil && fetchOpts.PackagePath != "" && isPackagePathSelectionError(err) {
-			log.Warnf("%s package path %q did not match the latest archive; retrying without package path", ep, fetchOpts.PackagePath)
-			opts.FetchOpts.PackagePath = ""
-			res, err = strategy.install(opts)
-		}
-		if err != nil {
-			return err
-		}
-		log.Infof("Done ensuring %s to %s", expandTrackedBinaryPath(binCfg.Path), color.GreenString(res.Version))
 	}
-
 	return nil
 }
 
-func isPackagePathSelectionError(err error) bool {
-	if err == nil {
-		return false
+// ensureBinary reinstalls a managed binary that is missing or whose bytes no
+// longer match the recorded hash.
+func ensureBinary(binCfg *config.Binary) error {
+	ep := binCfg.ExpandedPath()
+
+	_, statErr := os.Stat(ep)
+	if statErr == nil {
+		if !binCfg.IsSystemPackage() {
+			if err := validateStoredBinaryForReuse(binCfg); err != nil {
+				return err
+			}
+		}
+		hash, err := digest.File(ep)
+		if err != nil {
+			return err
+		}
+		if digest.Matches(hash, binCfg.Hash) {
+			return nil
+		}
+
+		log.Infof("%s hash does not match with config's, re-installing", ep)
+	} else if !os.IsNotExist(statErr) {
+		return statErr
 	}
-	if errors.Is(err, assets.ErrNoEligibleArchiveMember) || errors.Is(err, assets.ErrInvalidArchiveMemberSelection) {
-		return true
+
+	fetchOpts := providers.FetchOpts{Version: binCfg.Version}
+	if err := applyStoredFetch(binCfg, &fetchOpts); err != nil {
+		return err
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no files found in tar archive") ||
-		strings.Contains(msg, "no files found in zip archive")
+
+	res, err := reinstallStored(binCfg, storedInstallParams(binCfg, binCfg.URL, fetchOpts))
+	if err != nil {
+		return err
+	}
+	log.Infof("Done ensuring %s to %s", ep, color.GreenString(res.Version))
+	return nil
 }

@@ -43,3 +43,14 @@ func TestConfirm(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectOrEnterAsksWithOneOption(t *testing.T) {
+	stdin = bytes.NewReader([]byte("/custom/dir\n"))
+	got, err := SelectOrEnter("Pick a dir:", []string{"/usr/local/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "/custom/dir" {
+		t.Fatalf("got %q, want the typed value", got)
+	}
+}

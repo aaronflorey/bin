@@ -2,68 +2,150 @@ package providers
 
 import (
 	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func TestGoInstallFetchUsesIsolatedOutputOnBuildAndMetadataFailures(t *testing.T) {
-	previousCommand := goInstallCommand
-	t.Cleanup(func() { goInstallCommand = previousCommand })
+// fakeGoTool replaces the go tool with a helper process. It knows the given
+// module roots: `go list -m -json <module>@<version>` succeeds only for them,
+// and `go install` writes a binary into GOBIN unless failInstall is set. Every
+// invocation is appended to the returned log file, one line per call.
+func fakeGoTool(t *testing.T, modules []string, failInstall bool) (callLog string) {
+	t.Helper()
+	previous := goInstallCommand
+	t.Cleanup(func() { goInstallCommand = previous })
 
+	callLog = filepath.Join(t.TempDir(), "calls")
+	t.Setenv("GO_FAKE_MODULES", strings.Join(modules, ","))
+	t.Setenv("GO_FAKE_CALLS", callLog)
+	if failInstall {
+		t.Setenv("GO_FAKE_INSTALL_FAIL", "1")
+	}
+	goInstallCommand = func(_ string, args ...string) *exec.Cmd {
+		command := exec.Command(os.Args[0], append([]string{"-test.run=TestGoInstallHelperProcess", "--"}, args...)...)
+		command.Env = append(os.Environ(), "GO_WANT_GO_INSTALL_HELPER=1")
+		return command
+	}
+	return callLog
+}
+
+func goCalls(t *testing.T, callLog string) []string {
+	t.Helper()
+	content, err := os.ReadFile(callLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(content)), "\n")
+}
+
+// TestGoInstallHelperProcess is the fake go tool; it does nothing in a normal test run.
+func TestGoInstallHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_GO_INSTALL_HELPER") != "1" {
+		return
+	}
+	args := os.Args
+	for i, arg := range args {
+		if arg == "--" {
+			args = args[i+1:]
+			break
+		}
+	}
+
+	if calls := os.Getenv("GO_FAKE_CALLS"); calls != "" {
+		log, err := os.OpenFile(calls, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			os.Exit(4)
+		}
+		fmt.Fprintln(log, strings.Join(args, " "))
+		log.Close()
+	}
+
+	switch args[0] {
+	case "list":
+		module, version, _ := strings.Cut(args[len(args)-1], "@")
+		known := false
+		for _, root := range strings.Split(os.Getenv("GO_FAKE_MODULES"), ",") {
+			known = known || root == module
+		}
+		if !known {
+			fmt.Fprintf(os.Stderr, "go: module %s: not a module root\n", module)
+			os.Exit(1)
+		}
+		if version == "latest" {
+			version = "v1.2.3"
+		}
+		fmt.Printf(`{"Path":%q,"Version":%q,"Time":"2024-01-01T00:00:00Z"}`, module, version)
+		os.Exit(0)
+	case "install":
+		if os.Getenv("GO_FAKE_INSTALL_FAIL") == "1" {
+			os.Exit(1)
+		}
+		outputDir := os.Getenv("GOBIN")
+		if err := os.WriteFile(filepath.Join(outputDir, goInstallOutputName("tool", runtime.GOOS)), []byte("built"), 0o755); err != nil {
+			os.Exit(2)
+		}
+		if capture := os.Getenv("GO_INSTALL_CAPTURE"); capture != "" {
+			if err := os.WriteFile(capture, []byte(outputDir), 0o600); err != nil {
+				os.Exit(3)
+			}
+		}
+		os.Exit(0)
+	}
+	os.Exit(5)
+}
+
+func newTestGoInstall(t *testing.T, target string) *goinstall {
+	t.Helper()
+	p, err := newGoInstall(strings.TrimPrefix(target, "goinstall://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.(*goinstall)
+}
+
+func TestGoInstallBuildFailureLeavesNormalGOBINUntouched(t *testing.T) {
 	normalBin := filepath.Join(t.TempDir(), "tool")
 	if err := os.WriteFile(normalBin, []byte("existing"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GOBIN", filepath.Dir(normalBin))
+	fakeGoTool(t, []string{"example.test/tool"}, true)
 
-	t.Run("build failure", func(t *testing.T) {
-		goInstallCommand = func(string, ...string) *exec.Cmd {
-			return goInstallHelperCommand("fail")
-		}
-		g := &goinstall{repo: "example.test/tool", name: "tool", tag: "v1.0.0", httpClient: http.DefaultClient}
-		if _, err := g.Fetch(&FetchOpts{}); err == nil {
-			t.Fatal("Fetch succeeded after failed build")
-		}
-		contents, err := os.ReadFile(normalBin)
-		if err != nil || string(contents) != "existing" {
-			t.Fatalf("normal GOBIN executable = %q, err=%v", contents, err)
-		}
-	})
+	if _, err := newTestGoInstall(t, "example.test/tool@v1.0.0").Fetch(&FetchOpts{}); err == nil {
+		t.Fatal("Fetch succeeded after failed build")
+	}
+	contents, err := os.ReadFile(normalBin)
+	if err != nil || string(contents) != "existing" {
+		t.Fatalf("normal GOBIN executable = %q, err=%v", contents, err)
+	}
+}
 
-	t.Run("metadata fetch failure cleans output", func(t *testing.T) {
-		goInstallCommand = func(string, ...string) *exec.Cmd {
-			return goInstallHelperCommand("write")
-		}
-		capture := filepath.Join(t.TempDir(), "output-dir")
-		t.Setenv("GO_INSTALL_CAPTURE", capture)
-		g := &goinstall{
-			repo: "example.test/tool", name: "tool", tag: "v1.0.0",
-			httpClient: &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-				return nil, fmt.Errorf("metadata unavailable")
-			})},
-		}
-		if _, err := g.Fetch(&FetchOpts{}); err == nil {
-			t.Fatal("Fetch succeeded after metadata failure")
-		}
-		outputDir, err := os.ReadFile(capture)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(string(outputDir)); !os.IsNotExist(err) {
-			t.Fatalf("isolated output directory still exists: %v", err)
-		}
-		contents, err := os.ReadFile(normalBin)
-		if err != nil || string(contents) != "existing" {
-			t.Fatalf("normal GOBIN executable = %q, err=%v", contents, err)
-		}
-	})
+func TestGoInstallMetadataFailureCleansIsolatedOutput(t *testing.T) {
+	// Only the module root resolves at @latest; the explicit-version lookup
+	// after the install fails for a module the fake does not know.
+	fakeGoTool(t, []string{"example.test/tool"}, false)
+	capture := filepath.Join(t.TempDir(), "output-dir")
+	t.Setenv("GO_INSTALL_CAPTURE", capture)
+
+	g := newTestGoInstall(t, "example.test/tool@v1.0.0")
+	g.latest = &goModule{Path: "example.test/tool", Version: "v1.2.3"}
+	g.repo = "example.test/missing"
+	if _, err := g.Fetch(&FetchOpts{}); err == nil {
+		t.Fatal("Fetch succeeded after metadata failure")
+	}
+
+	outputDir, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(string(outputDir)); !os.IsNotExist(err) {
+		t.Fatalf("isolated output directory still exists: %v", err)
+	}
 }
 
 func TestGoInstallOutputName(t *testing.T) {
@@ -78,17 +160,12 @@ func TestGoInstallOutputName(t *testing.T) {
 	}
 }
 
-func TestGoInstallFetchCleansIsolatedOutputWhenStreamCloses(t *testing.T) {
-	previousCommand := goInstallCommand
-	t.Cleanup(func() { goInstallCommand = previousCommand })
-	var outputDir string
-	goInstallCommand = func(string, ...string) *exec.Cmd {
-		return goInstallHelperCommand("write")
-	}
+func TestGoInstallFetchCleansIsolatedOutputWhenFileCloses(t *testing.T) {
+	fakeGoTool(t, []string{"example.test/tool"}, false)
 	capture := filepath.Join(t.TempDir(), "output-dir")
 	t.Setenv("GO_INSTALL_CAPTURE", capture)
-	g := &goinstall{repo: "example.test/tool", name: "tool", tag: "v1.0.0", httpClient: versionInfoClient()}
-	file, err := g.Fetch(&FetchOpts{})
+
+	file, err := newTestGoInstall(t, "example.test/tool@v1.0.0").Fetch(&FetchOpts{})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -96,391 +173,113 @@ func TestGoInstallFetchCleansIsolatedOutputWhenStreamCloses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outputDir = string(output)
-	if _, err := io.ReadAll(file.Data); err != nil {
+	if _, err := os.Stat(string(output)); err != nil {
+		t.Fatalf("isolated output directory missing while the file is open: %v", err)
+	}
+	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := file.Data.(io.Closer).Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(outputDir); !os.IsNotExist(err) {
+	if _, err := os.Stat(string(output)); !os.IsNotExist(err) {
 		t.Fatalf("isolated output directory still exists: %v", err)
 	}
 }
 
-func TestGoInstallFetchUsesBaseModuleMetadataAndCommandTarget(t *testing.T) {
-	previousCommand := goInstallCommand
-	previousModulePath := goInstallModulePath
-	t.Cleanup(func() {
-		goInstallCommand = previousCommand
-		goInstallModulePath = previousModulePath
-	})
-
+func TestGoInstallFetchResolvesBaseModuleAndInstallTarget(t *testing.T) {
 	for _, test := range []struct {
-		name            string
-		target          string
-		baseModule      string
-		metadataPath    string
-		commandArgument string
+		name        string
+		target      string
+		wantInstall string
+		wantVersion string
+		wantCalls   []string
 	}{
 		{
-			name:            "module root latest",
-			target:          "goinstall://example.test/acme/tool",
-			baseModule:      "example.test/acme/tool",
-			metadataPath:    "/example.test/acme/tool/@latest",
-			commandArgument: "example.test/acme/tool@v1.2.3",
+			name:        "module root latest",
+			target:      "goinstall://example.test/acme/tool",
+			wantInstall: "install example.test/acme/tool@v1.2.3",
+			wantVersion: "v1.2.3",
+			wantCalls:   []string{"list -m -json example.test/acme/tool@latest"},
 		},
 		{
-			name:            "nested command version",
-			target:          "goinstall://example.test/acme/tool/cmd/tool@v1.2.3",
-			baseModule:      "example.test/acme/tool",
-			metadataPath:    "/example.test/acme/tool/@v/v1.2.3.info",
-			commandArgument: "example.test/acme/tool/cmd/tool@v1.2.3",
+			name:        "nested command explicit version",
+			target:      "goinstall://example.test/acme/tool/cmd/tool@v1.2.3",
+			wantInstall: "install example.test/acme/tool/cmd/tool@v1.2.3",
+			wantVersion: "v1.2.3",
+			wantCalls: []string{
+				"list -m -json example.test/acme/tool/cmd/tool@latest",
+				"list -m -json example.test/acme/tool/cmd@latest",
+				"list -m -json example.test/acme/tool@latest",
+			},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			goInstallModulePath = func(module string) (string, bool) {
-				if module == "example.test/acme/tool/cmd/tool" {
-					return test.baseModule, true
-				}
-				return module, false
-			}
+			callLog := fakeGoTool(t, []string{"example.test/acme/tool"}, false)
 
-			var commandArgs []string
-			goInstallCommand = func(_ string, args ...string) *exec.Cmd {
-				commandArgs = append([]string(nil), args...)
-				return goInstallHelperCommand("write")
-			}
-
-			var metadataPath string
-			p, err := newGoInstall(test.target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			g := p.(*goinstall)
-			g.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
-				metadataPath = request.URL.Path
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`{"Version":"v1.2.3","Time":"2024-01-01T00:00:00Z"}`)),
-				}, nil
-			})}
-
-			file, err := g.Fetch(&FetchOpts{})
+			file, err := newTestGoInstall(t, test.target).Fetch(&FetchOpts{})
 			if err != nil {
 				t.Fatalf("Fetch: %v", err)
 			}
-			if err := file.Data.(io.Closer).Close(); err != nil {
+			if err := file.Close(); err != nil {
 				t.Fatalf("close fetched file: %v", err)
 			}
-
-			if metadataPath != test.metadataPath {
-				t.Errorf("metadata request path = %q, want %q", metadataPath, test.metadataPath)
+			if file.Version != test.wantVersion {
+				t.Errorf("version = %q, want %q", file.Version, test.wantVersion)
 			}
-			if got := strings.Join(commandArgs, " "); got != "install "+test.commandArgument {
-				t.Errorf("go command arguments = %q, want %q", got, "install "+test.commandArgument)
+			if file.PublishedAt == nil {
+				t.Error("published time missing")
 			}
-		})
-	}
-}
 
-func goInstallHelperCommand(mode string) *exec.Cmd {
-	command := exec.Command(os.Args[0], "-test.run=TestGoInstallHelperProcess", "--", mode)
-	command.Env = append(os.Environ(), "GO_WANT_GO_INSTALL_HELPER=1")
-	return command
-}
-
-func TestGoInstallHelperProcess(t *testing.T) {
-	if os.Getenv("GO_WANT_GO_INSTALL_HELPER") != "1" {
-		return
-	}
-	if len(os.Args) == 0 || os.Args[len(os.Args)-1] == "fail" {
-		os.Exit(1)
-	}
-	outputDir := os.Getenv("GOBIN")
-	if err := os.WriteFile(filepath.Join(outputDir, goInstallOutputName("tool", runtime.GOOS)), []byte("built"), 0o755); err != nil {
-		os.Exit(2)
-	}
-	if capture := os.Getenv("GO_INSTALL_CAPTURE"); capture != "" {
-		if err := os.WriteFile(capture, []byte(outputDir), 0o600); err != nil {
-			os.Exit(3)
-		}
-	}
-	os.Exit(0)
-}
-
-func versionInfoClient() *http.Client {
-	return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"Version":"v1.0.0","Time":"2024-01-01T00:00:00Z"}`)), Header: make(http.Header)}, nil
-	})}
-}
-
-func TestModuleRemoveVersion(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		out  string
-	}{
-		{name: "no version", in: "github.com/example/tool", out: "github.com/example/tool"},
-		{name: "with version", in: "github.com/example/tool@v1.2.3", out: "github.com/example/tool"},
-		{name: "with latest", in: "github.com/example/tool@latest", out: "github.com/example/tool"},
-		{name: "sub-path with version", in: "github.com/example/tool/cmd/mytool@v1.0.0", out: "github.com/example/tool/cmd/mytool"},
-		{name: "empty string", in: "", out: ""},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got := moduleRemoveVersion(c.in)
-			if got != c.out {
-				t.Errorf("moduleRemoveVersion(%q) = %q, want %q", c.in, got, c.out)
+			calls := goCalls(t, callLog)
+			for _, want := range append([]string{test.wantInstall}, test.wantCalls...) {
+				if !slices.Contains(calls, want) {
+					t.Errorf("go calls %q lack %q", calls, want)
+				}
 			}
 		})
 	}
 }
 
-func TestBaseModulePathWith(t *testing.T) {
-	// lister simulates go list -m: returns the module path only for known modules.
-	lister := func(knownModules map[string]string) func(mod string) (string, error) {
-		return func(mod string) (string, error) {
-			if v, ok := knownModules[mod]; ok {
-				return v, nil
-			}
-			return "", fmt.Errorf("no module")
-		}
-	}
+func TestGoInstallResolvesSubPathToBaseModule(t *testing.T) {
+	fakeGoTool(t, []string{"go.kenn.io/kata"}, false)
+	g := newTestGoInstall(t, "goinstall://go.kenn.io/kata/cmd/kata@latest")
 
-	cases := []struct {
-		name         string
-		input        string
-		modules      map[string]string
-		wantPath     string
-		wantSubFound bool
-	}{
-		{
-			name:  "no sub-path: module root matches full path",
-			input: "github.com/example/tool",
-			modules: map[string]string{
-				"github.com/example/tool": "github.com/example/tool",
-			},
-			wantPath:     "github.com/example/tool",
-			wantSubFound: false,
-		},
-		{
-			name:  "sub-path: cmd/mytool lives under base module",
-			input: "github.com/example/tool/cmd/mytool",
-			modules: map[string]string{
-				"github.com/example/tool": "github.com/example/tool",
-			},
-			wantPath:     "github.com/example/tool",
-			wantSubFound: true,
-		},
-		{
-			name:         "no module found at all",
-			input:        "github.com/nonexistent/thing/cmd/foo",
-			modules:      map[string]string{},
-			wantPath:     "",
-			wantSubFound: false,
-		},
-		{
-			name:  "sub-path two levels deep",
-			input: "github.com/example/suite/pkg/sub/cmd/tool",
-			modules: map[string]string{
-				"github.com/example/suite": "github.com/example/suite",
-			},
-			wantPath:     "github.com/example/suite",
-			wantSubFound: true,
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			gotPath, gotFound := baseModulePathWith(c.input, lister(c.modules))
-			if gotPath != c.wantPath {
-				t.Errorf("path: got %q, want %q", gotPath, c.wantPath)
-			}
-			if gotFound != c.wantSubFound {
-				t.Errorf("found: got %v, want %v", gotFound, c.wantSubFound)
-			}
-		})
-	}
-}
-
-func TestNewGoInstallSubPath(t *testing.T) {
-	cases := []struct {
-		name        string
-		url         string
-		wantRepo    string
-		wantSubPath string
-		wantTag     string
-		wantName    string
-	}{
-		{
-			name:        "simple module, no sub-path",
-			url:         "goinstall://github.com/example/tool",
-			wantRepo:    "github.com/example/tool",
-			wantSubPath: "",
-			wantTag:     "latest",
-			wantName:    "tool",
-		},
-		{
-			name:        "versioned module root preserves import path separators",
-			url:         "goinstall://github.com/example/tool@v1.2.3",
-			wantRepo:    "github.com/example/tool",
-			wantSubPath: "",
-			wantTag:     "v1.2.3",
-			wantName:    "tool",
-		},
-		{
-			name:        "versioned nested command preserves import path separators",
-			url:         "goinstall://github.com/example/tool/cmd/tool@v1.2.3",
-			wantRepo:    "github.com/example/tool/cmd/tool",
-			wantSubPath: "",
-			wantTag:     "v1.2.3",
-			wantName:    "tool",
-		},
-	}
-
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			p, err := newGoInstall(c.url)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			g, ok := p.(*goinstall)
-			if !ok {
-				t.Fatalf("expected *goinstall")
-			}
-			if g.repo != c.wantRepo {
-				t.Errorf("repo: got %q, want %q", g.repo, c.wantRepo)
-			}
-			if g.subPath != c.wantSubPath {
-				t.Errorf("subPath: got %q, want %q", g.subPath, c.wantSubPath)
-			}
-			if g.tag != c.wantTag {
-				t.Errorf("tag: got %q, want %q", g.tag, c.wantTag)
-			}
-			if g.name != c.wantName {
-				t.Errorf("name: got %q, want %q", g.name, c.wantName)
-			}
-		})
-	}
-}
-
-func TestSubPathLatestUsesBaseModule(t *testing.T) {
-	// Simulate: repo is a sub-package, resolveSubPath finds the base module.
-	// After resolution, latestURL() must point to the base module, not the sub-package.
-	p, err := newGoInstall("goinstall://go.kenn.io/kata/cmd/kata@latest")
+	release, err := g.GetLatestVersion()
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("GetLatestVersion: %v", err)
 	}
-	g := p.(*goinstall)
-
-	// Mock the module resolver: go.kenn.io/kata is the base module.
-	resolver := func(noVer string) (string, bool) {
-		if noVer == "go.kenn.io/kata/cmd/kata" {
-			return "go.kenn.io/kata", true
-		}
-		return "", false
+	if g.repo != "go.kenn.io/kata" || g.subPath != "/cmd/kata" {
+		t.Errorf("repo, subPath = %q, %q; want go.kenn.io/kata, /cmd/kata", g.repo, g.subPath)
 	}
-
-	g.resolveSubPathWith(resolver)
-
-	if g.repo != "go.kenn.io/kata" {
-		t.Errorf("repo: got %q, want %q", g.repo, "go.kenn.io/kata")
-	}
-	if g.subPath != "/cmd/kata" {
-		t.Errorf("subPath: got %q, want %q", g.subPath, "/cmd/kata")
-	}
-
-	wantLatestURL := "https://proxy.golang.org/go.kenn.io/kata/@latest"
-	if got := g.latestURL(); got != wantLatestURL {
-		t.Errorf("latestURL(): got %q, want %q", got, wantLatestURL)
-	}
-
-	// Also verify GetLatestVersion sends the request to the base module URL.
-	var requestedURL string
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestedURL = r.URL.String()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"Version":"v1.2.3","Time":"2024-01-01T00:00:00Z"}`)
-	}))
-	defer ts.Close()
-
-	g.httpClient = ts.Client()
-	// Point the proxy base to our test server.
-	g.repo = strings.TrimPrefix(ts.URL, "https://")
-	// Since we're testing URL routing, override latestURL to use the test server.
-	// Reset repo to the base module so latestURL() builds the right path.
-	g.repo = "go.kenn.io/kata"
-
-	// Replace httpClient with a transport that redirects to our test server.
-	g.httpClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			req.URL.Scheme = "http"
-			req.URL.Host = strings.TrimPrefix(ts.URL, "http://")
-			return ts.Client().Transport.RoundTrip(req)
-		}),
-	}
-
-	_, _ = g.GetLatestVersion()
-
-	// The request should have gone to /go.kenn.io/kata/@latest, not /go.kenn.io/kata/cmd/kata/@latest.
-	if !strings.Contains(requestedURL, "/go.kenn.io/kata/@latest") {
-		t.Errorf("expected request to base module @latest, got %q", requestedURL)
-	}
-	if strings.Contains(requestedURL, "/cmd/kata") {
-		t.Errorf("request should not include sub-path, got %q", requestedURL)
+	if release.Version != "v1.2.3" || release.URL != "go.kenn.io/kata" {
+		t.Errorf("release = %+v", release)
 	}
 }
 
-// roundTripFunc adapts a function to http.RoundTripper.
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
-func TestGetVersionInfoNon200(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprint(w, "module not found")
-	}))
-	defer ts.Close()
-
-	g := &goinstall{httpClient: ts.Client()}
-	_, err := g.getVersionInfo(ts.URL + "/@latest")
-	if err == nil {
-		t.Fatal("expected error for 404 response")
-	}
-
-	errMsg := err.Error()
-	if !strings.Contains(errMsg, "404") {
-		t.Errorf("error should mention status code 404, got: %s", errMsg)
-	}
-	if !strings.Contains(errMsg, "module not found") {
-		t.Errorf("error should include response body snippet, got: %s", errMsg)
-	}
-	if !strings.Contains(errMsg, ts.URL) {
-		t.Errorf("error should include request URL, got: %s", errMsg)
+func TestGoInstallReportsUnresolvableModule(t *testing.T) {
+	fakeGoTool(t, nil, false)
+	_, err := newTestGoInstall(t, "goinstall://example.test/missing/cmd").GetLatestVersion()
+	if err == nil || !strings.Contains(err.Error(), "not a module root") {
+		t.Fatalf("error = %v, want go list diagnostics", err)
 	}
 }
 
-func TestGetVersionInfo500(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, "internal server error")
-	}))
-	defer ts.Close()
-
-	g := &goinstall{httpClient: ts.Client()}
-	_, err := g.getVersionInfo(ts.URL + "/@latest")
-	if err == nil {
-		t.Fatal("expected error for 500 response")
+func TestParseRepo(t *testing.T) {
+	cases := []struct {
+		url                         string
+		wantRepo, wantTag, wantName string
+	}{
+		{url: "github.com/example/tool", wantRepo: "github.com/example/tool", wantName: "tool"},
+		{url: "github.com/example/tool@latest", wantRepo: "github.com/example/tool", wantName: "tool"},
+		{url: "github.com/example/tool@v1.2.3", wantRepo: "github.com/example/tool", wantTag: "v1.2.3", wantName: "tool"},
+		{url: "github.com/example/tool/cmd/tool@v1.2.3", wantRepo: "github.com/example/tool/cmd/tool", wantTag: "v1.2.3", wantName: "tool"},
+		{url: "tool@v1.2.3", wantRepo: "tool", wantTag: "v1.2.3", wantName: "tool"},
 	}
 
-	errMsg := err.Error()
-	if !strings.Contains(errMsg, "500") {
-		t.Errorf("error should mention status code 500, got: %s", errMsg)
+	for _, c := range cases {
+		t.Run(c.url, func(t *testing.T) {
+			repo, tag, name := parseRepo(c.url)
+			if repo != c.wantRepo || tag != c.wantTag || name != c.wantName {
+				t.Errorf("parseRepo(%q) = %q, %q, %q; want %q, %q, %q", c.url, repo, tag, name, c.wantRepo, c.wantTag, c.wantName)
+			}
+		})
 	}
 }

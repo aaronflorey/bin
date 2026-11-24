@@ -1,15 +1,19 @@
 package cmd
 
 import (
-	"os"
+	"maps"
+	"os/exec"
 	"path/filepath"
-	"runtime"
-	"sort"
+	"slices"
 	"strings"
 
+	"github.com/aaronflorey/bin/pkg/binfs"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/caarlos0/log"
 )
+
+// lookPathCommand resolves a command on PATH; tests replace it.
+var lookPathCommand = exec.LookPath
 
 type miseTakeover struct {
 	configPath string
@@ -32,15 +36,12 @@ func reconcileMiseTakeovers(bins map[string]*config.Binary, dryRun bool) (map[st
 		for _, takeover := range takeovers {
 			paths = append(paths, takeover.configPath)
 		}
-		if err := config.RemoveBinaries(paths); err != nil {
+		if err := config.RemoveBinariesLocked(paths, nil); err != nil {
 			return nil, err
 		}
 	}
 
-	remaining := make(map[string]*config.Binary, len(bins)-len(takeovers))
-	for path, binary := range bins {
-		remaining[path] = binary
-	}
+	remaining := maps.Clone(bins)
 	for _, takeover := range takeovers {
 		delete(remaining, takeover.configPath)
 		if dryRun {
@@ -53,19 +54,13 @@ func reconcileMiseTakeovers(bins map[string]*config.Binary, dryRun bool) (map[st
 }
 
 func findMiseTakeovers(bins map[string]*config.Binary) []miseTakeover {
-	paths := make([]string, 0, len(bins))
-	for path := range bins {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-
 	takeovers := make([]miseTakeover, 0)
-	for _, configPath := range paths {
+	for _, configPath := range slices.Sorted(maps.Keys(bins)) {
 		binary := bins[configPath]
-		if binary == nil || effectiveInstallMode(binary.InstallMode) != installModeBinary {
+		if binary.IsSystemPackage() {
 			continue
 		}
-		tracked := expandTrackedBinaryPath(binary.Path)
+		tracked := binary.ExpandedPath()
 		command := filepath.Base(tracked)
 		if tracked == "" || command == "." || command == string(filepath.Separator) {
 			continue
@@ -92,7 +87,7 @@ func isMiseShim(path string) bool {
 	}
 
 	shimTarget, err := filepath.EvalSymlinks(cleaned)
-	if err != nil || !isMiseExecutable(shimTarget) {
+	if err != nil || !binfs.SameCommand(filepath.Base(shimTarget), "mise") {
 		return false
 	}
 	misePath, err := lookPathCommand("mise")
@@ -101,26 +96,4 @@ func isMiseShim(path string) bool {
 	}
 	miseTarget, err := filepath.EvalSymlinks(misePath)
 	return err == nil && sameExecutablePath(shimTarget, miseTarget)
-}
-
-func isMiseExecutable(path string) bool {
-	name := strings.ToLower(filepath.Base(path))
-	return name == "mise" || name == "mise.exe"
-}
-
-func sameExecutablePath(left, right string) bool {
-	left, leftErr := filepath.Abs(filepath.Clean(left))
-	right, rightErr := filepath.Abs(filepath.Clean(right))
-	if leftErr != nil || rightErr != nil {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return strings.EqualFold(left, right)
-	}
-	if left == right {
-		return true
-	}
-	leftInfo, leftErr := os.Stat(left)
-	rightInfo, rightErr := os.Stat(right)
-	return leftErr == nil && rightErr == nil && os.SameFile(leftInfo, rightInfo)
 }

@@ -34,16 +34,6 @@ func TestIsPackagePathSelectionError(t *testing.T) {
 			want: false,
 		},
 		{
-			name: "tar archive package path mismatch",
-			err:  errors.New("no files found in tar archive, use -p flag to manually select . PackagePath [foo/bar]"),
-			want: true,
-		},
-		{
-			name: "zip archive package path mismatch",
-			err:  errors.New("No files found in zip archive. PackagePath [foo/bar]"),
-			want: true,
-		},
-		{
 			name: "unrelated error",
 			err:  errors.New("network timeout"),
 			want: false,
@@ -64,13 +54,12 @@ func TestEnsureAppliesPersistedSelectionIntent(t *testing.T) {
 	installDir := setupTestConfig(t)
 	path := filepath.Join(installDir, "missing-tool")
 	shell := "bash"
-	if err := config.UpsertBinary(&config.Binary{Path: path, RemoteName: "missing-tool", Version: "1.0.0", URL: "https://example.test/tool", Provider: "github", SourceAsset: "tool-cli-v1.0.0-linux-amd64-musl.tar.gz", PackagePath: "tool-v1/bin/tool", CompletionShell: &shell}); err != nil {
+	if err := config.UpsertBinaries(&config.Binary{Path: path, RemoteName: "missing-tool", Version: "1.0.0", URL: "https://example.test/tool", Provider: "github", SourceAsset: "tool-cli-v1.0.0-linux-amd64-musl.tar.gz", PackagePath: "tool-v1/bin/tool", CompletionShell: &shell}); err != nil {
 		t.Fatal(err)
 	}
 
-	previousFactory := installProviderFactory
-	t.Cleanup(func() { installProviderFactory = previousFactory })
-	installProviderFactory = func(string, string) (providers.Provider, error) {
+	holdNewProvider(t)
+	newProvider = func(string, string) (providers.Provider, error) {
 		return fetchBinaryTestProvider{id: "github", fetchFn: func(opts *providers.FetchOpts) (*providers.File, error) {
 			if opts.SelectionIntent == nil || opts.SelectionIntent.LogicalProduct != "tool" || opts.SelectionIntent.ArchiveMember != "bin/tool" {
 				t.Fatalf("ensure derived selection intent = %#v", opts.SelectionIntent)
@@ -109,36 +98,33 @@ func TestEnsureAppliesPersistedSelectionIntent(t *testing.T) {
 func TestEnsureUsesPersistedDMGExecutablePath(t *testing.T) {
 	setupTestConfig(t)
 	applications := t.TempDir()
-	previousApplicationsDir := applicationsDir
-	applicationsDir = applications
-	t.Cleanup(func() { applicationsDir = previousApplicationsDir })
+	previousApplicationsDir := packageManager.ApplicationsDir
+	packageManager.ApplicationsDir = applications
+	t.Cleanup(func() { packageManager.ApplicationsDir = previousApplicationsDir })
 
 	actualPath := filepath.Join(applications, "Fastpotify.app", "Contents", "MacOS", "Fastpotify-bin")
 	if err := os.MkdirAll(filepath.Dir(actualPath), 0o755); err != nil {
 		t.Fatalf("create app executable directory: %v", err)
 	}
 	writeTestBinary(t, actualPath)
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path: actualPath, RemoteName: "spotify", Version: "1.0.0", Hash: "different", URL: "https://example.test/fastpotify", Provider: "github",
-		InstallMode: installModeSystemPackage, PackageType: "dmg", AppBundle: "Fastpotify.app",
+		InstallMode: config.InstallModeSystemPackage, PackageType: "dmg", AppBundle: "Fastpotify.app",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	originalRegistry := lifecycleRegistry
-	t.Cleanup(func() { lifecycleRegistry = originalRegistry })
+	holdLifecycleRegistry(t)
 	installed := false
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeSystemPackage: {
-			applyStoredFetch: originalRegistry[installModeSystemPackage].applyStoredFetch,
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeSystemPackage: {
+			install: func(opts installParams) (*installResult, error) {
 				installed = true
 				if opts.Path != actualPath || opts.AppBundle != "Fastpotify.app" || opts.FetchOpts.PackageName != "spotify" {
 					t.Fatalf("ensure install options = %#v, want persisted executable and bundle", opts)
 				}
-				return &InstallResult{Version: opts.FetchOpts.Version, Path: opts.Path}, nil
+				return &installResult{Version: opts.FetchOpts.Version, Path: opts.Path}, nil
 			},
-			resolvePath: originalRegistry[installModeSystemPackage].resolvePath,
 		},
 	}
 

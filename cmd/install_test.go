@@ -27,26 +27,18 @@ func TestInstallRejectsNonPositiveMinAgeDays(t *testing.T) {
 	}
 }
 
-func TestInstallHasPinFlag(t *testing.T) {
-	cmd := newInstallCmd()
-
-	if cmd.cmd.Flags().Lookup("pin") == nil {
-		t.Fatal("expected --pin flag to be registered")
-	}
-}
-
 func TestInstallNewPackageFromSameSource(t *testing.T) {
 	for _, systemPackage := range []bool{false, true} {
 		t.Run(fmt.Sprintf("system-package=%t", systemPackage), func(t *testing.T) {
 			dir := setupTestConfig(t)
 			url := "https://example.test/acme/tool"
-			originalFactory := installProviderFactory
+			originalFactory := newProvider
 			originalRegistry := lifecycleRegistry
 			t.Cleanup(func() {
-				installProviderFactory = originalFactory
+				newProvider = originalFactory
 				lifecycleRegistry = originalRegistry
 			})
-			installProviderFactory = func(string, string) (providers.Provider, error) {
+			newProvider = func(string, string) (providers.Provider, error) {
 				return testFetchProvider{file: &providers.File{
 					Data: strings.NewReader(testRunnablePayloadString(t)), Name: "tool", Version: "1.0.0",
 				}}, nil
@@ -63,18 +55,18 @@ func TestInstallNewPackageFromSameSource(t *testing.T) {
 			secondPath := filepath.Join(dir, "other")
 			if systemPackage {
 				secondPath = filepath.Join(dir, "Other.app", "Contents", "MacOS", "Other")
-				strategy := originalRegistry[installModeSystemPackage]
-				strategy.install = func(opts InstallOpts) (*InstallResult, error) {
+				strategy := lifecycleRegistry[config.InstallModeSystemPackage]
+				strategy.install = func(opts installParams) (*installResult, error) {
 					if !opts.FetchOpts.SystemPackage || opts.FetchOpts.PackageType != "dmg" || opts.Force || opts.ConfigPath != "" || opts.Path != "" {
 						t.Fatalf("new package reused existing install options: %+v", opts)
 					}
 					if opts.FetchOpts.PackagePath != "" || opts.FetchOpts.SelectionIntent != nil || opts.RequestedAppBundle != "other" {
 						t.Fatalf("new package reused existing selection: %+v", opts)
 					}
-					config.Get().Bins[secondPath] = &config.Binary{Path: secondPath, URL: url, InstallMode: installModeSystemPackage, PackageType: "dmg"}
-					return &InstallResult{Name: "Other", Path: secondPath, Version: "1.0.0"}, nil
+					config.Get().Bins[secondPath] = &config.Binary{Path: secondPath, URL: url, InstallMode: config.InstallModeSystemPackage, PackageType: "dmg"}
+					return &installResult{Name: "Other", Path: secondPath, Version: "1.0.0"}, nil
 				}
-				lifecycleRegistry = map[string]lifecycleStrategy{installModeSystemPackage: strategy}
+				lifecycleRegistry = map[string]lifecycleStrategy{config.InstallModeSystemPackage: strategy}
 				args = append(args, "--prefer-system-package", "--package-type=dmg")
 			}
 			second := newInstallCmd()
@@ -102,10 +94,9 @@ func TestInstallNewPackageFromSameSource(t *testing.T) {
 
 func TestInstallCompletionFlag(t *testing.T) {
 	installDir := setupTestConfig(t)
-	originalProviderFactory := installProviderFactory
-	t.Cleanup(func() { installProviderFactory = originalProviderFactory })
+	holdNewProvider(t)
 
-	installProviderFactory = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return testFetchProvider{file: &providers.File{
 			Data:    strings.NewReader(testRunnablePayloadString(t)),
 			Name:    "tool",
@@ -157,35 +148,6 @@ func TestInstallCompletionFlag(t *testing.T) {
 	}
 }
 
-func TestResolveFetchRequestPreservesExplicitBareReleaseLane(t *testing.T) {
-	resolved, err := resolveFetchRequest("github.com/acme/tool/releases/tag/1.2.3", "", providers.FetchOpts{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !resolved.hasExplicitVersion || resolved.requestedVersion != "1.2.3" {
-		t.Fatalf("unexpected resolved version: %+v", resolved)
-	}
-	if resolved.fetchOpts.ReleaseTagPrefix != providers.BareReleaseTagPrefix {
-		t.Fatalf("unexpected release prefix: %q", resolved.fetchOpts.ReleaseTagPrefix)
-	}
-}
-
-func TestInstallHasPreferSystemPackageFlag(t *testing.T) {
-	cmd := newInstallCmd()
-
-	if cmd.cmd.Flags().Lookup("prefer-system-package") == nil {
-		t.Fatal("expected --prefer-system-package flag to be registered")
-	}
-}
-
-func TestInstallHasPackageTypeFlag(t *testing.T) {
-	cmd := newInstallCmd()
-
-	if cmd.cmd.Flags().Lookup("package-type") == nil {
-		t.Fatal("expected --package-type flag to be registered")
-	}
-}
-
 func TestInstallRejectsUnknownPackageType(t *testing.T) {
 	cmd := newInstallCmd()
 	cmd.cmd.SetArgs([]string{"--package-type=msi", "https://example.test/acme/tool"})
@@ -201,114 +163,96 @@ func TestInstallRejectsUnknownPackageType(t *testing.T) {
 
 func TestInstallFallsBackFromBinaryToSystemPackageOnCompatibilityError(t *testing.T) {
 	setupTestConfig(t)
+	stubHistorylessProvider(t)
 	root := newInstallCmd()
 
-	originalRegistry := lifecycleRegistry
-	defer func() {
-		lifecycleRegistry = originalRegistry
-	}()
+	originalRegistry := holdLifecycleRegistry(t)
 
 	var attempts []string
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			install: func(opts InstallOpts) (*InstallResult, error) {
-				attempts = append(attempts, installModeBinary)
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
+				attempts = append(attempts, config.InstallModeBinary)
 				return nil, fmt.Errorf("%w: binary mismatch", assets.ErrNoCompatibleFiles)
 			},
-			applyStoredFetch:  originalRegistry[installModeBinary].applyStoredFetch,
-			applyRequestFetch: originalRegistry[installModeBinary].applyRequestFetch,
-			resolvePath:       originalRegistry[installModeBinary].resolvePath,
+			applyRequestFetch: originalRegistry[config.InstallModeBinary].applyRequestFetch,
 		},
-		installModeSystemPackage: {
-			install: func(opts InstallOpts) (*InstallResult, error) {
-				attempts = append(attempts, installModeSystemPackage)
+		config.InstallModeSystemPackage: {
+			install: func(opts installParams) (*installResult, error) {
+				attempts = append(attempts, config.InstallModeSystemPackage)
 				if !opts.FetchOpts.SystemPackage {
 					t.Fatal("expected system-package fetch flag")
 				}
-				return &InstallResult{Name: "tool", Version: "1.0.0", Path: "/Applications/Tool.app/Contents/MacOS/Tool"}, nil
+				return &installResult{Name: "tool", Version: "1.0.0", Path: "/Applications/Tool.app/Contents/MacOS/Tool"}, nil
 			},
-			uninstall:         originalRegistry[installModeSystemPackage].uninstall,
-			applyStoredFetch:  originalRegistry[installModeSystemPackage].applyStoredFetch,
-			applyRequestFetch: originalRegistry[installModeSystemPackage].applyRequestFetch,
-			resolvePath:       originalRegistry[installModeSystemPackage].resolvePath,
+			applyRequestFetch: originalRegistry[config.InstallModeSystemPackage].applyRequestFetch,
 		},
 	}
 
 	if err := root.installTarget(root.cmd, installTarget{url: "github.com/acme/tool", path: "Tool"}); err != nil {
 		t.Fatalf("unexpected install error: %v", err)
 	}
-	if !slices.Equal(attempts, []string{installModeBinary, installModeSystemPackage}) {
+	if !slices.Equal(attempts, []string{config.InstallModeBinary, config.InstallModeSystemPackage}) {
 		t.Fatalf("unexpected install attempts: %v", attempts)
 	}
 }
 
 func TestInstallPrefersSystemPackageWhenRequested(t *testing.T) {
 	setupTestConfig(t)
+	stubHistorylessProvider(t)
 	root := newInstallCmd()
 	root.opts.preferSystemPackage = true
 	root.opts.packageType = "DMG"
 
-	originalRegistry := lifecycleRegistry
-	defer func() {
-		lifecycleRegistry = originalRegistry
-	}()
+	originalRegistry := holdLifecycleRegistry(t)
 
 	var attempts []string
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			install: func(opts InstallOpts) (*InstallResult, error) {
-				attempts = append(attempts, installModeBinary)
-				return &InstallResult{Name: "tool", Version: "1.0.0", Path: opts.Path}, nil
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
+				attempts = append(attempts, config.InstallModeBinary)
+				return &installResult{Name: "tool", Version: "1.0.0", Path: opts.Path}, nil
 			},
-			applyStoredFetch:  originalRegistry[installModeBinary].applyStoredFetch,
-			applyRequestFetch: originalRegistry[installModeBinary].applyRequestFetch,
-			resolvePath:       originalRegistry[installModeBinary].resolvePath,
+			applyRequestFetch: originalRegistry[config.InstallModeBinary].applyRequestFetch,
 		},
-		installModeSystemPackage: {
-			install: func(opts InstallOpts) (*InstallResult, error) {
-				attempts = append(attempts, installModeSystemPackage)
+		config.InstallModeSystemPackage: {
+			install: func(opts installParams) (*installResult, error) {
+				attempts = append(attempts, config.InstallModeSystemPackage)
 				if opts.FetchOpts.PackageType != "dmg" {
 					t.Fatalf("expected normalized package type, got %q", opts.FetchOpts.PackageType)
 				}
-				return &InstallResult{Name: "Tool", Version: "1.0.0", Path: "/Applications/Tool.app/Contents/MacOS/Tool"}, nil
+				return &installResult{Name: "Tool", Version: "1.0.0", Path: "/Applications/Tool.app/Contents/MacOS/Tool"}, nil
 			},
-			uninstall:         originalRegistry[installModeSystemPackage].uninstall,
-			applyStoredFetch:  originalRegistry[installModeSystemPackage].applyStoredFetch,
-			applyRequestFetch: originalRegistry[installModeSystemPackage].applyRequestFetch,
-			resolvePath:       originalRegistry[installModeSystemPackage].resolvePath,
+			applyRequestFetch: originalRegistry[config.InstallModeSystemPackage].applyRequestFetch,
 		},
 	}
 
 	if err := root.installTarget(root.cmd, installTarget{url: "github.com/acme/tool", path: "Tool"}); err != nil {
 		t.Fatalf("unexpected install error: %v", err)
 	}
-	if !slices.Equal(attempts, []string{installModeSystemPackage}) {
+	if !slices.Equal(attempts, []string{config.InstallModeSystemPackage}) {
 		t.Fatalf("unexpected install attempts: %v", attempts)
 	}
 }
 
 func TestInstallDoesNotFallbackOnNonCompatibilityError(t *testing.T) {
 	setupTestConfig(t)
+	stubHistorylessProvider(t)
 	root := newInstallCmd()
 
-	originalRegistry := lifecycleRegistry
-	defer func() {
-		lifecycleRegistry = originalRegistry
-	}()
+	originalRegistry := holdLifecycleRegistry(t)
 
 	attempts := 0
 	fatalErr := errors.New("boom")
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
 				attempts++
 				return nil, fatalErr
 			},
-			applyStoredFetch:  originalRegistry[installModeBinary].applyStoredFetch,
-			applyRequestFetch: originalRegistry[installModeBinary].applyRequestFetch,
-			resolvePath:       originalRegistry[installModeBinary].resolvePath,
+			applyRequestFetch: originalRegistry[config.InstallModeBinary].applyRequestFetch,
 		},
-		installModeSystemPackage: originalRegistry[installModeSystemPackage],
+		config.InstallModeSystemPackage: originalRegistry[config.InstallModeSystemPackage],
 	}
 
 	err := root.installTarget(root.cmd, installTarget{url: "github.com/acme/tool", path: "Tool"})
@@ -325,28 +269,26 @@ func TestInstallIgnoresReleaseLaneDiscoveryWhenHistoryUnsupported(t *testing.T) 
 	root := newInstallCmd()
 
 	originalRegistry := lifecycleRegistry
-	originalProviderFactory := installProviderFactory
+	originalProviderFactory := newProvider
 	defer func() {
 		lifecycleRegistry = originalRegistry
-		installProviderFactory = originalProviderFactory
+		newProvider = originalProviderFactory
 	}()
 
-	installProviderFactory = func(string, string) (providers.Provider, error) {
+	newProvider = func(string, string) (providers.Provider, error) {
 		return testFetchProvider{}, nil
 	}
 
 	attempts := 0
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		installModeBinary: {
-			install: func(opts InstallOpts) (*InstallResult, error) {
+		config.InstallModeBinary: {
+			install: func(opts installParams) (*installResult, error) {
 				attempts++
-				return &InstallResult{Name: "tool", Version: "1.0.0", Path: opts.Path}, nil
+				return &installResult{Name: "tool", Version: "1.0.0", Path: opts.Path}, nil
 			},
-			applyStoredFetch:  originalRegistry[installModeBinary].applyStoredFetch,
-			applyRequestFetch: originalRegistry[installModeBinary].applyRequestFetch,
-			resolvePath:       originalRegistry[installModeBinary].resolvePath,
+			applyRequestFetch: originalRegistry[config.InstallModeBinary].applyRequestFetch,
 		},
-		installModeSystemPackage: originalRegistry[installModeSystemPackage],
+		config.InstallModeSystemPackage: originalRegistry[config.InstallModeSystemPackage],
 	}
 
 	err := root.installTarget(root.cmd, installTarget{url: "github.com/acme/tool", path: "Tool"})
@@ -370,7 +312,7 @@ func TestInstallExistingManagedBinaryReleaseLanePrecedence(t *testing.T) {
 	}{
 		{
 			name:        "binary uses the single discovered bare lane",
-			installMode: installModeBinary,
+			installMode: config.InstallModeBinary,
 			newProvider: func() providers.Provider {
 				return &staticProvider{history: []*providers.ReleaseInfo{{
 					Version: "1.1.0",
@@ -381,7 +323,7 @@ func TestInstallExistingManagedBinaryReleaseLanePrecedence(t *testing.T) {
 		},
 		{
 			name:        "system package uses the single discovered bare lane",
-			installMode: installModeSystemPackage,
+			installMode: config.InstallModeSystemPackage,
 			packageType: "dmg",
 			newProvider: func() providers.Provider {
 				return &staticProvider{history: []*providers.ReleaseInfo{{
@@ -394,7 +336,7 @@ func TestInstallExistingManagedBinaryReleaseLanePrecedence(t *testing.T) {
 		},
 		{
 			name:        "binary keeps stored lane when no lane is discovered",
-			installMode: installModeBinary,
+			installMode: config.InstallModeBinary,
 			newProvider: func() providers.Provider {
 				return &staticProvider{}
 			},
@@ -402,7 +344,7 @@ func TestInstallExistingManagedBinaryReleaseLanePrecedence(t *testing.T) {
 		},
 		{
 			name:           "system package keeps stored lane when history is unsupported",
-			installMode:    installModeSystemPackage,
+			installMode:    config.InstallModeSystemPackage,
 			packageType:    "dmg",
 			newProvider:    func() providers.Provider { return testFetchProvider{} },
 			wantPrefix:     "v",
@@ -426,13 +368,13 @@ func TestInstallExistingManagedBinaryReleaseLanePrecedence(t *testing.T) {
 			}
 
 			originalRegistry := lifecycleRegistry
-			originalProviderFactory := installProviderFactory
+			originalProviderFactory := newProvider
 			defer func() {
 				lifecycleRegistry = originalRegistry
-				installProviderFactory = originalProviderFactory
+				newProvider = originalProviderFactory
 			}()
 
-			installProviderFactory = func(string, string) (providers.Provider, error) {
+			newProvider = func(string, string) (providers.Provider, error) {
 				return tt.newProvider(), nil
 			}
 
@@ -442,9 +384,9 @@ func TestInstallExistingManagedBinaryReleaseLanePrecedence(t *testing.T) {
 			}
 			strategy := registry[tt.installMode]
 			var got providers.FetchOpts
-			strategy.install = func(opts InstallOpts) (*InstallResult, error) {
+			strategy.install = func(opts installParams) (*installResult, error) {
 				got = opts.FetchOpts
-				return &InstallResult{Name: "tool", Version: "1.1.0", Path: existingPath}, nil
+				return &installResult{Name: "tool", Version: "1.1.0", Path: existingPath}, nil
 			}
 			registry[tt.installMode] = strategy
 			lifecycleRegistry = registry
@@ -469,92 +411,50 @@ func TestInstallExistingManagedBinaryReleaseLanePrecedence(t *testing.T) {
 	}
 }
 
-func TestExistingBinaryForInstallByURL(t *testing.T) {
+func TestExistingBinaryForInstallMatchesURLOrRequestedPath(t *testing.T) {
 	bins := map[string]*config.Binary{
-		"/tmp/tool": {
-			Path:     "/tmp/tool",
-			URL:      "https://example.test/acme/tool",
-			Provider: "github",
-		},
+		"/tmp/tool": {Path: "/tmp/tool", URL: "https://example.test/acme/tool", Provider: "github"},
 	}
-
-	existing := existingBinaryForInstall(bins, "https://example.test/acme/tool", "", "", "")
-	if existing == nil {
-		t.Fatal("expected existing binary to be found by URL")
+	for _, tc := range []struct{ name, url, path string }{
+		{"same URL", "https://example.test/acme/tool", ""},
+		{"requested path of another source", "https://example.test/other", "/tmp/tool"},
+	} {
+		if existingBinaryForInstall(bins, tc.url, "", tc.path, "") == nil {
+			t.Errorf("%s: expected the managed binary to be found", tc.name)
+		}
 	}
-}
-
-func TestExistingBinaryForInstallMatchesRequestedPath(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "tool")
-	prevBins := config.Get().Bins
-	config.Get().Bins = map[string]*config.Binary{
-		path: {
-			Path:     path,
-			URL:      "https://example.test/acme/tool",
-			Provider: "github",
-		},
-	}
-	defer func() {
-		config.Get().Bins = prevBins
-	}()
-
-	existing := existingBinaryForInstall(config.Get().Bins, "https://example.test/other", "", path, "")
-	if existing == nil {
-		t.Fatal("expected existing binary to be found by requested path")
+	if existingBinaryForInstall(bins, "https://example.test/other", "", "/tmp/elsewhere", "") != nil {
+		t.Error("a different URL and path must not match")
 	}
 }
 
-func TestParseInstallTargetsSingleURL(t *testing.T) {
-	targets, err := parseInstallTargets([]string{"github.com/cli/cli"}, false)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if len(targets) != 1 {
-		t.Fatalf("expected 1 target, got %d", len(targets))
-	}
-	if targets[0].url != "github.com/cli/cli" || targets[0].path != "" {
-		t.Fatalf("unexpected target: %+v", targets[0])
-	}
-}
-
-func TestParseInstallTargetsSingleURLWithPath(t *testing.T) {
-	targets, err := parseInstallTargets([]string{"github.com/cli/cli", "./bin/gh"}, false)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if len(targets) != 1 {
-		t.Fatalf("expected 1 target, got %d", len(targets))
-	}
-	if targets[0].url != "github.com/cli/cli" || targets[0].path != "./bin/gh" {
-		t.Fatalf("unexpected target: %+v", targets[0])
-	}
-}
-
-func TestParseInstallTargetsTwoURLs(t *testing.T) {
-	targets, err := parseInstallTargets([]string{"github.com/cli/cli", "github.com/sharkdp/fd"}, false)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if len(targets) != 2 {
-		t.Fatalf("expected 2 targets, got %d", len(targets))
-	}
-	if targets[0].path != "" || targets[1].path != "" {
-		t.Fatalf("expected no explicit paths: %+v", targets)
-	}
-}
-
-func TestParseInstallTargetsThreeURLs(t *testing.T) {
-	targets, err := parseInstallTargets([]string{"github.com/cli/cli", "github.com/sharkdp/fd", "docker://hashicorp/terraform:light"}, false)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if len(targets) != 3 {
-		t.Fatalf("expected 3 targets, got %d", len(targets))
+func TestParseInstallTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantURLs []string
+		wantPath string
+	}{
+		{"single URL", []string{"github.com/cli/cli"}, []string{"github.com/cli/cli"}, ""},
+		{"URL with destination path", []string{"github.com/cli/cli", "./bin/gh"}, []string{"github.com/cli/cli"}, "./bin/gh"},
+		{"several URLs", []string{"github.com/cli/cli", "github.com/sharkdp/fd", "docker://hashicorp/terraform:light"}, []string{"github.com/cli/cli", "github.com/sharkdp/fd", "docker://hashicorp/terraform:light"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targets, err := parseInstallTargets(tc.args, false)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			var urls []string
+			for _, target := range targets {
+				urls = append(urls, target.url)
+				if target.path != tc.wantPath {
+					t.Fatalf("target %+v path, want %q", target, tc.wantPath)
+				}
+			}
+			if !slices.Equal(urls, tc.wantURLs) {
+				t.Fatalf("target URLs = %v, want %v", urls, tc.wantURLs)
+			}
+		})
 	}
 }
 

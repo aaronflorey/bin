@@ -3,13 +3,17 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/aaronflorey/bin/pkg/assets"
 	"github.com/aaronflorey/bin/pkg/config"
+	"github.com/aaronflorey/bin/pkg/digest"
 )
 
 func TestExportWritesInstalledBinsToStdout(t *testing.T) {
@@ -20,7 +24,7 @@ func TestExportWritesInstalledBinsToStdout(t *testing.T) {
 		t.Fatalf("failed to write installed test binary: %v", err)
 	}
 
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:        installedPath,
 		RemoteName:  "generic-tool",
 		Version:     "1.2.3",
@@ -33,7 +37,7 @@ func TestExportWritesInstalledBinsToStdout(t *testing.T) {
 	}
 
 	missingPath := filepath.Join(t.TempDir(), "missing-tool")
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:       missingPath,
 		RemoteName: "missing-tool",
 		Version:    "0.1.0",
@@ -62,7 +66,7 @@ func TestExportWritesInstalledBinsToStdout(t *testing.T) {
 		t.Fatalf("expected 1 exported binary, got %d", len(exported))
 	}
 
-	expectedHash, err := hashFile(installedPath)
+	expectedHash, err := digest.File(installedPath)
 	if err != nil {
 		t.Fatalf("failed to hash installed binary: %v", err)
 	}
@@ -93,7 +97,7 @@ func TestExportWritesToFileWhenPathIsProvided(t *testing.T) {
 		t.Fatalf("failed to write installed test binary: %v", err)
 	}
 
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:       installedPath,
 		RemoteName: "another-generic-tool",
 		Version:    "2.3.4",
@@ -137,7 +141,7 @@ func TestExportImportPreservesIntegrityProvenanceWithoutLocalVerification(t *tes
 	if err := os.WriteFile(installedPath, []byte("integrity-tool-content"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path: installedPath, RemoteName: "integrity-tool", Version: "1.0.0", Hash: "old-hash", URL: "https://example.test/tool", Provider: "generic",
 		DownloadIntegrity:  &config.IntegrityRecord{Algorithm: "sha256", Expected: "download", Observed: "download", Source: "release", Scope: "download", Result: "verified"},
 		InstalledIntegrity: &config.IntegrityRecord{Algorithm: "sha256", Expected: "old-hash", Observed: "old-hash", Source: "release", Scope: "installed", Result: "verified"},
@@ -165,9 +169,12 @@ func TestExportImportPreservesIntegrityProvenanceWithoutLocalVerification(t *tes
 
 	setupTestConfig(t)
 	payload, err := json.Marshal([]portableBinary{{
-		Name: "integrity-tool", RemoteName: "integrity-tool", Version: "1.0.0", Hash: exported[0].Hash, URL: "https://example.test/tool", Provider: "generic",
-		DownloadIntegrity:  exported[0].DownloadIntegrity,
-		InstalledIntegrity: &config.IntegrityRecord{Algorithm: "sha256", Expected: "installed", Observed: exported[0].Hash, Source: "release", Scope: "installed", Result: "verified"},
+		Name: "integrity-tool",
+		Binary: config.Binary{
+			RemoteName: "integrity-tool", Version: "1.0.0", Hash: exported[0].Hash, URL: "https://example.test/tool", Provider: "generic",
+			DownloadIntegrity:  exported[0].DownloadIntegrity,
+			InstalledIntegrity: &config.IntegrityRecord{Algorithm: "sha256", Expected: "installed", Observed: exported[0].Hash, Source: "release", Scope: "installed", Result: "verified"},
+		},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +201,7 @@ func TestExportImportKeepsCompletionOwnershipLocal(t *testing.T) {
 		"bash": {Path: filepath.Join(filepath.Dir(os.Getenv("BIN_CONFIG")), "completions", "bash", "completion-tool"), SHA256: "local-hash"},
 	}
 	localShell := "bash"
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path: installedPath, RemoteName: "completion-tool", Version: "1.0.0", Hash: "old-hash", URL: "https://example.test/tool", Provider: "generic",
 		CompletionShell:     &localShell,
 		CompletionOwnership: localOwnership,
@@ -250,293 +257,72 @@ func TestExportImportKeepsCompletionOwnershipLocal(t *testing.T) {
 	}
 }
 
-func TestExportListWritesURLsToStdout(t *testing.T) {
-	setupTestConfig(t)
-
-	binDir := t.TempDir()
-	firstPath := filepath.Join(binDir, "z-tool")
-	if err := os.WriteFile(firstPath, []byte("z-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write first installed test binary: %v", err)
-	}
-	secondPath := filepath.Join(binDir, "a-tool")
-	if err := os.WriteFile(secondPath, []byte("a-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write second installed test binary: %v", err)
-	}
-
-	if err := config.UpsertBinaries([]*config.Binary{
-		{
-			Path:       firstPath,
-			RemoteName: "z-tool",
-			Version:    "1.0.0",
-			URL:        "https://example.com/tools/z-tool/releases/tag/v1.0.0",
-			Provider:   "gitlab",
-		},
-		{
-			Path:       secondPath,
-			RemoteName: "a-tool",
-			Version:    "2.0.0",
-			URL:        "https://example.com/tools/a-tool/releases/tag/v2.0.0",
-			Provider:   "gitlab",
-		},
-	}); err != nil {
-		t.Fatalf("failed to seed binaries: %v", err)
-	}
-
-	cmd := newExportCmd().cmd
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"--format=list"})
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected export command error: %v", err)
-	}
-
-	got := out.String()
-	want := strings.Join([]string{
+func TestExportURLFormats(t *testing.T) {
+	// Sorted by path: a-tool, github-tool, z-tool. GitHub release URLs are exported (and persisted) in their short form.
+	wantURLs := []string{
 		"https://example.com/tools/a-tool/releases/tag/v2.0.0",
-		"https://example.com/tools/z-tool/releases/tag/v1.0.0",
-	}, "\n") + "\n"
-	if got != want {
-		t.Fatalf("unexpected list output:\n got: %q\nwant: %q", got, want)
-	}
-}
-
-func TestExportListWritesURLsToFile(t *testing.T) {
-	setupTestConfig(t)
-
-	installedPath := filepath.Join(t.TempDir(), "file-list-tool")
-	if err := os.WriteFile(installedPath, []byte("file-list-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write installed test binary: %v", err)
-	}
-
-	if err := config.UpsertBinary(&config.Binary{
-		Path:       installedPath,
-		RemoteName: "file-list-tool",
-		Version:    "1.0.0",
-		URL:        "https://example.com/tools/file-list-tool/releases/tag/v1.0.0",
-		Provider:   "gitlab",
-	}); err != nil {
-		t.Fatalf("failed to upsert binary: %v", err)
-	}
-
-	outPath := filepath.Join(t.TempDir(), "export.txt")
-
-	cmd := newExportCmd().cmd
-	cmd.SetArgs([]string{"--format=list", outPath})
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected export command error: %v", err)
-	}
-
-	raw, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatalf("failed to read export file: %v", err)
-	}
-
-	if got, want := string(raw), "https://example.com/tools/file-list-tool/releases/tag/v1.0.0\n"; got != want {
-		t.Fatalf("unexpected list file output: got %q, want %q", got, want)
-	}
-}
-
-func TestExportLineWritesURLsToStdout(t *testing.T) {
-	setupTestConfig(t)
-
-	binDir := t.TempDir()
-	firstPath := filepath.Join(binDir, "z-tool")
-	if err := os.WriteFile(firstPath, []byte("z-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write first installed test binary: %v", err)
-	}
-	secondPath := filepath.Join(binDir, "a-tool")
-	if err := os.WriteFile(secondPath, []byte("a-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write second installed test binary: %v", err)
-	}
-
-	if err := config.UpsertBinaries([]*config.Binary{
-		{
-			Path:       firstPath,
-			RemoteName: "z-tool",
-			Version:    "1.0.0",
-			URL:        "https://example.com/tools/z-tool/releases/tag/v1.0.0",
-			Provider:   "gitlab",
-		},
-		{
-			Path:       secondPath,
-			RemoteName: "a-tool",
-			Version:    "2.0.0",
-			URL:        "https://example.com/tools/a-tool/releases/tag/v2.0.0",
-			Provider:   "gitlab",
-		},
-	}); err != nil {
-		t.Fatalf("failed to seed binaries: %v", err)
-	}
-
-	cmd := newExportCmd().cmd
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"--format=line"})
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected export command error: %v", err)
-	}
-
-	got := out.String()
-	want := strings.Join([]string{
-		"https://example.com/tools/a-tool/releases/tag/v2.0.0",
-		"https://example.com/tools/z-tool/releases/tag/v1.0.0",
-	}, " ") + "\n"
-	if got != want {
-		t.Fatalf("unexpected line output:\n got: %q\nwant: %q", got, want)
-	}
-}
-
-func TestExportLineWritesURLsToFile(t *testing.T) {
-	setupTestConfig(t)
-
-	installedPath := filepath.Join(t.TempDir(), "file-line-tool")
-	if err := os.WriteFile(installedPath, []byte("file-line-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write installed test binary: %v", err)
-	}
-
-	if err := config.UpsertBinary(&config.Binary{
-		Path:       installedPath,
-		RemoteName: "file-line-tool",
-		Version:    "1.0.0",
-		URL:        "https://example.com/tools/file-line-tool/releases/tag/v1.0.0",
-		Provider:   "gitlab",
-	}); err != nil {
-		t.Fatalf("failed to upsert binary: %v", err)
-	}
-
-	outPath := filepath.Join(t.TempDir(), "export.txt")
-
-	cmd := newExportCmd().cmd
-	cmd.SetArgs([]string{"--format=line", outPath})
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected export command error: %v", err)
-	}
-
-	raw, err := os.ReadFile(outPath)
-	if err != nil {
-		t.Fatalf("failed to read export file: %v", err)
-	}
-
-	if got, want := string(raw), "https://example.com/tools/file-line-tool/releases/tag/v1.0.0\n"; got != want {
-		t.Fatalf("unexpected line file output: got %q, want %q", got, want)
-	}
-}
-
-func TestExportNormalizesGitHubURLsInListOutput(t *testing.T) {
-	setupTestConfig(t)
-
-	binDir := t.TempDir()
-	githubPath := filepath.Join(binDir, "github-tool")
-	if err := os.WriteFile(githubPath, []byte("github-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write github test binary: %v", err)
-	}
-	otherPath := filepath.Join(binDir, "gitlab-tool")
-	if err := os.WriteFile(otherPath, []byte("gitlab-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write non-github test binary: %v", err)
-	}
-
-	if err := config.UpsertBinaries([]*config.Binary{
-		{
-			Path:       githubPath,
-			RemoteName: "github-tool",
-			Version:    "1.2.3",
-			URL:        "https://github.com/example/github-tool/releases/tag/v1.2.3",
-			Provider:   "github",
-		},
-		{
-			Path:       otherPath,
-			RemoteName: "gitlab-tool",
-			Version:    "4.5.6",
-			URL:        "https://gitlab.com/example/gitlab-tool/-/releases/v4.5.6",
-			Provider:   "gitlab",
-		},
-	}); err != nil {
-		t.Fatalf("failed to seed binaries: %v", err)
-	}
-
-	cmd := newExportCmd().cmd
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetArgs([]string{"--format=list"})
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected export command error: %v", err)
-	}
-
-	got := out.String()
-	want := strings.Join([]string{
 		"github.com/example/github-tool",
-		"https://gitlab.com/example/gitlab-tool/-/releases/v4.5.6",
-	}, "\n") + "\n"
-	if got != want {
-		t.Fatalf("unexpected normalized list output:\n got: %q\nwant: %q", got, want)
+		"https://example.com/tools/z-tool/releases/tag/v1.0.0",
 	}
-}
+	for _, tc := range []struct {
+		format, separator string
+		toFile            bool
+	}{
+		{"list", "\n", false},
+		{"list", "\n", true},
+		{"line", " ", false},
+		{"line", " ", true},
+	} {
+		t.Run(fmt.Sprintf("%s to file=%t", tc.format, tc.toFile), func(t *testing.T) {
+			setupTestConfig(t)
+			binDir := t.TempDir()
+			var bins []*config.Binary
+			for _, seed := range []struct{ name, version, url, provider string }{
+				{"z-tool", "1.0.0", "https://example.com/tools/z-tool/releases/tag/v1.0.0", "gitlab"},
+				{"a-tool", "2.0.0", "https://example.com/tools/a-tool/releases/tag/v2.0.0", "gitlab"},
+				{"github-tool", "1.2.3", "https://github.com/example/github-tool/releases/tag/v1.2.3", "github"},
+			} {
+				path := filepath.Join(binDir, seed.name)
+				if err := os.WriteFile(path, []byte(seed.name+"-content"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				bins = append(bins, &config.Binary{Path: path, RemoteName: seed.name, Version: seed.version, URL: seed.url, Provider: seed.provider})
+			}
+			if err := config.UpsertBinaries(bins...); err != nil {
+				t.Fatal(err)
+			}
 
-func TestExportPersistsNormalizedGitHubURLs(t *testing.T) {
-	setupTestConfig(t)
+			cmd := newExportCmd().cmd
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			args := []string{"--format=" + tc.format}
+			outPath := filepath.Join(t.TempDir(), "export.txt")
+			if tc.toFile {
+				args = append(args, outPath)
+			}
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("export: %v", err)
+			}
 
-	binDir := t.TempDir()
-	githubPath := filepath.Join(binDir, "github-tool")
-	if err := os.WriteFile(githubPath, []byte("github-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write github test binary: %v", err)
-	}
-	otherPath := filepath.Join(binDir, "gitlab-tool")
-	if err := os.WriteFile(otherPath, []byte("gitlab-tool-content"), 0o755); err != nil {
-		t.Fatalf("failed to write non-github test binary: %v", err)
-	}
-
-	if err := config.UpsertBinaries([]*config.Binary{
-		{
-			Path:       githubPath,
-			RemoteName: "github-tool",
-			Version:    "1.2.3",
-			URL:        "https://github.com/example/github-tool/releases/tag/v1.2.3",
-			Provider:   "github",
-		},
-		{
-			Path:       otherPath,
-			RemoteName: "gitlab-tool",
-			Version:    "4.5.6",
-			URL:        "https://gitlab.com/example/gitlab-tool/-/releases/v4.5.6",
-			Provider:   "gitlab",
-		},
-	}); err != nil {
-		t.Fatalf("failed to seed binaries: %v", err)
-	}
-
-	cmd := newExportCmd().cmd
-	cmd.SetArgs([]string{"--format=list"})
-
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("unexpected export command error: %v", err)
-	}
-
-	githubBin := config.Get().Bins[githubPath]
-	if githubBin.URL != "github.com/example/github-tool" {
-		t.Fatalf("unexpected normalized github URL: got %q, want %q", githubBin.URL, "github.com/example/github-tool")
-	}
-
-	otherBin := config.Get().Bins[otherPath]
-	if otherBin.URL != "https://gitlab.com/example/gitlab-tool/-/releases/v4.5.6" {
-		t.Fatalf("unexpected non-github URL: got %q, want %q", otherBin.URL, "https://gitlab.com/example/gitlab-tool/-/releases/v4.5.6")
-	}
-}
-
-func TestExportRejectsUnknownFormat(t *testing.T) {
-	cmd := newExportCmd().cmd
-	cmd.SetArgs([]string{"--format=xml"})
-
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected export command to reject unknown format")
-	}
-	if !strings.Contains(err.Error(), `unsupported --format "xml"`) {
-		t.Fatalf("unexpected error: %v", err)
+			got := out.String()
+			if tc.toFile {
+				raw, err := os.ReadFile(outPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = string(raw)
+			}
+			if want := strings.Join(wantURLs, tc.separator) + "\n"; got != want {
+				t.Fatalf("export output = %q, want %q", got, want)
+			}
+			if stored := config.Get().Bins[bins[2].Path].URL; stored != "github.com/example/github-tool" {
+				t.Fatalf("stored github URL = %q, want the normalized form", stored)
+			}
+			if stored := config.Get().Bins[bins[1].Path].URL; stored != wantURLs[0] {
+				t.Fatalf("stored gitlab URL = %q, want it unchanged", stored)
+			}
+		})
 	}
 }
 
@@ -703,7 +489,7 @@ func TestImportOutputsInstalledUpdatedSkipped(t *testing.T) {
 			URL:        "https://example.com/tools/updated-tool/releases/tag/v0.9.0",
 			Provider:   "github",
 		},
-	}); err != nil {
+	}...); err != nil {
 		t.Fatalf("failed to seed binaries: %v", err)
 	}
 
@@ -766,10 +552,10 @@ func TestImportOutputsInstalledUpdatedSkipped(t *testing.T) {
 func TestExportImportRoundTripsLegacyDMGMetadata(t *testing.T) {
 	setupTestConfig(t)
 
-	originalApplicationsDir := applicationsDir
-	applicationsDir = t.TempDir()
-	t.Cleanup(func() { applicationsDir = originalApplicationsDir })
-	installedPath := filepath.Join(applicationsDir, "Fastpotify.app", "Contents", "MacOS", "Fastpotify-bin")
+	originalApplicationsDir := packageManager.ApplicationsDir
+	packageManager.ApplicationsDir = t.TempDir()
+	t.Cleanup(func() { packageManager.ApplicationsDir = originalApplicationsDir })
+	installedPath := filepath.Join(packageManager.ApplicationsDir, "Fastpotify.app", "Contents", "MacOS", "Fastpotify-bin")
 	if err := os.MkdirAll(filepath.Dir(installedPath), 0o755); err != nil {
 		t.Fatalf("failed to create app bundle: %v", err)
 	}
@@ -777,14 +563,14 @@ func TestExportImportRoundTripsLegacyDMGMetadata(t *testing.T) {
 		t.Fatalf("failed to write installed test binary: %v", err)
 	}
 
-	if err := config.UpsertBinary(&config.Binary{
+	if err := config.UpsertBinaries(&config.Binary{
 		Path:             installedPath,
 		RemoteName:       "spotify",
 		Version:          "1.2.3",
 		Hash:             "old-hash",
 		URL:              "https://example.com/tools/spotify/releases/tag/v1.2.3",
 		Provider:         "github",
-		InstallMode:      installModeSystemPackage,
+		InstallMode:      config.InstallModeSystemPackage,
 		PackageType:      "dmg",
 		AppBundle:        "Fastpotify.app",
 		SourceAsset:      "spotify-macos-arm64.dmg",
@@ -813,7 +599,7 @@ func TestExportImportRoundTripsLegacyDMGMetadata(t *testing.T) {
 	if exported[0].Name != "Fastpotify-bin" {
 		t.Fatalf("unexpected exported executable name: %s", exported[0].Name)
 	}
-	if exported[0].InstallMode != installModeSystemPackage {
+	if exported[0].InstallMode != config.InstallModeSystemPackage {
 		t.Fatalf("unexpected install mode: %s", exported[0].InstallMode)
 	}
 	if exported[0].PackageType != "dmg" {
@@ -847,7 +633,7 @@ func TestExportImportRoundTripsLegacyDMGMetadata(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected imported binary at %s", importedPath)
 	}
-	if binCfg.InstallMode != installModeSystemPackage {
+	if binCfg.InstallMode != config.InstallModeSystemPackage {
 		t.Fatalf("unexpected imported install mode: %s", binCfg.InstallMode)
 	}
 	if binCfg.PackageType != "dmg" {
@@ -888,11 +674,11 @@ func TestExportImportDerivesAndRoundTripsSelectionIntent(t *testing.T) {
 		SourceAsset: "tool-cli-v2.0.0-linux-amd64-musl-avx2.tar.gz",
 		PackagePath: "tool-v2/bin/tool",
 	}
-	intent := storedSelectionIntent(legacy)
+	intent := assets.StoredSelectionDescriptor(legacy)
 	if intent == nil || intent.LogicalProduct != "tool" || intent.Target == nil || intent.Target.CPUVariant != "avx2" || intent.ArchiveMember != "bin/tool" || intent.Variant == nil || *intent.Variant != "cli" {
 		t.Fatalf("derived selection intent = %#v", intent)
 	}
-	if err := config.UpsertBinary(legacy); err != nil {
+	if err := config.UpsertBinaries(legacy); err != nil {
 		t.Fatalf("seed binary: %v", err)
 	}
 
@@ -906,7 +692,7 @@ func TestExportImportDerivesAndRoundTripsSelectionIntent(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &exported); err != nil {
 		t.Fatalf("decode export: %v", err)
 	}
-	if len(exported) != 1 || !equalSelectionDescriptor(exported[0].SelectionIntent, intent) {
+	if len(exported) != 1 || !reflect.DeepEqual(exported[0].SelectionIntent, intent) {
 		t.Fatalf("exported selection intent = %#v, want %#v", exported, intent)
 	}
 	if config.Get().Bins[installedPath].SelectionIntent != nil {
@@ -928,7 +714,7 @@ func TestExportImportDerivesAndRoundTripsSelectionIntent(t *testing.T) {
 		t.Fatalf("import: %v", err)
 	}
 	imported := config.Get().Bins[filepath.Join(config.Get().DefaultPath, "tool")]
-	if imported == nil || !equalSelectionDescriptor(imported.SelectionIntent, intent) {
+	if imported == nil || !reflect.DeepEqual(imported.SelectionIntent, intent) {
 		t.Fatalf("imported selection intent = %#v, want %#v", imported, intent)
 	}
 	if imported.SourceAsset != "tool-cli-v2.0.0-linux-amd64-musl-avx2.tar.gz" {
@@ -952,7 +738,7 @@ func TestExportImportLeavesUnsupportedLegacySelectionIntentAbsent(t *testing.T) 
 		Provider:    "generic",
 		PackagePath: "legacy/tool",
 	}
-	if err := config.UpsertBinary(legacy); err != nil {
+	if err := config.UpsertBinaries(legacy); err != nil {
 		t.Fatalf("seed legacy binary: %v", err)
 	}
 
@@ -1213,10 +999,33 @@ func setupTestConfig(t *testing.T) string {
 	}
 
 	t.Setenv("BIN_CONFIG", cfgPath)
-	if err := config.CheckAndLoad(); err != nil {
+	if err := config.CheckAndLoad(nil); err != nil {
 		t.Fatalf("failed to load test config: %v", err)
 	}
 	config.Get().DefaultPath = defaultPath
 	config.Get().Bins = map[string]*config.Binary{}
 	return defaultPath
+}
+
+func TestImportRejectsNullAndInvalidEntries(t *testing.T) {
+	for name, payload := range map[string]string{
+		"null entry":   `[null]`,
+		"empty name":   `[{"name": ""}]`,
+		"unsafe name":  `[{"name": "../escape"}]`,
+		"padded name":  `[{"name": " tool"}]`,
+		"not an array": `{"name": "tool"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			setupTestConfig(t)
+			importCmd := newImportCmd().cmd
+			importCmd.SetIn(strings.NewReader(payload))
+			importCmd.SetArgs([]string{"--skip-ensure"})
+			if err := importCmd.Execute(); err == nil {
+				t.Fatalf("import accepted %s", payload)
+			}
+			if len(config.Get().Bins) != 0 {
+				t.Fatalf("rejected import changed config: %+v", config.Get().Bins)
+			}
+		})
+	}
 }

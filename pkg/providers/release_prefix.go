@@ -2,12 +2,21 @@ package providers
 
 import (
 	"strings"
-	"unicode"
 
 	version "github.com/hashicorp/go-version"
 )
 
 const BareReleaseTagPrefix = "@bare"
+
+// ReleaseLanePrefix converts a release lane, as ReleaseTagPrefix reports it,
+// into the prefix a fetch request carries. The bare lane has no text before
+// the version, so a request names it BareReleaseTagPrefix explicitly.
+func ReleaseLanePrefix(lane string) string {
+	if lane == "" {
+		return BareReleaseTagPrefix
+	}
+	return lane
+}
 
 func fetchedReleaseTagPrefix(version, requestedPrefix string) string {
 	if requestedPrefix == BareReleaseTagPrefix {
@@ -16,11 +25,13 @@ func fetchedReleaseTagPrefix(version, requestedPrefix string) string {
 	return ReleaseTagPrefix(version)
 }
 
-// ReleaseTagPrefix returns the exact prefix before the first digit in a tag.
-// Examples: v1.2.3 -> v, pi-v0.1.0 -> pi-v, 1.2.3 -> "".
+// ReleaseTagPrefix returns the release lane of a tag: the prerelease lane when
+// the tag has one (v1.0.0-beta.1 -> beta), the whole tag when it has no digits,
+// and otherwise the text before the first digit (v1.2.3 -> v, pi-v0.1.0 -> pi-v,
+// 1.2.3 -> "").
 func ReleaseTagPrefix(tag string) string {
 	tag = strings.TrimSpace(tag)
-	if tag != "" && strings.IndexFunc(tag, unicode.IsDigit) < 0 {
+	if tag != "" && firstDigit(tag) < 0 {
 		return tag
 	}
 	if prereleaseLane := releaseTagPrereleaseLane(tag); prereleaseLane != "" {
@@ -29,7 +40,7 @@ func ReleaseTagPrefix(tag string) string {
 	return legacyReleaseTagPrefix(tag)
 }
 
-func MatchesReleaseTagPrefix(tag, prefix string) bool {
+func matchesReleaseTagPrefix(tag, prefix string) bool {
 	prefix = strings.TrimSpace(prefix)
 	if prefix == BareReleaseTagPrefix {
 		return ReleaseTagPrefix(tag) == ""
@@ -61,24 +72,13 @@ func EffectiveReleaseTagPrefix(version, storedPrefix string) string {
 	return storedPrefix
 }
 
-func SelectReleaseByPrefix(releases []*ReleaseInfo, prefix string) *ReleaseInfo {
-	prefix = strings.TrimSpace(prefix)
-	for _, release := range releases {
-		if release == nil {
-			continue
-		}
-		if MatchesReleaseTagPrefix(release.Version, prefix) {
-			return release
-		}
-	}
-	return nil
+func firstDigit(tag string) int {
+	return strings.IndexFunc(tag, func(r rune) bool { return r >= '0' && r <= '9' })
 }
 
 func legacyReleaseTagPrefix(tag string) string {
-	for i, r := range tag {
-		if r >= '0' && r <= '9' {
-			return tag[:i]
-		}
+	if i := firstDigit(tag); i >= 0 {
+		return tag[:i]
 	}
 	return ""
 }
@@ -96,7 +96,7 @@ func releaseTagPrereleaseLane(tag string) string {
 }
 
 func releaseTagPrereleaseToken(tag string) string {
-	start := strings.IndexFunc(tag, unicode.IsDigit)
+	start := firstDigit(tag)
 	if start < 0 {
 		return ""
 	}

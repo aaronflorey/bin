@@ -16,37 +16,31 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aaronflorey/bin/pkg/completion"
 	"github.com/aaronflorey/bin/pkg/config"
 )
 
-func TestArtifactFormatsRecognizeOnlySupportedDecoders(t *testing.T) {
+func TestSniffArtifactFormat(t *testing.T) {
+	tarHeader := make([]byte, 512)
+	copy(tarHeader[257:], "ustar")
 	for _, test := range []struct {
-		name        string
-		header      []byte
-		format      artifactFormat
-		unsupported bool
+		name   string
+		header []byte
+		format artifactFormat
 	}{
-		{name: "tool", format: artifactFormatPlain},
-		{name: "tool.tar", format: artifactFormatPlain},
-		{name: "tool.zip", format: artifactFormatPlain},
-		{name: "tool.gz", header: []byte{0x1f, 0x8b}, format: artifactFormatGzip},
-		{name: "tool.xz", header: []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}, format: artifactFormatXz},
-		{name: "tool.bz2", header: []byte("BZh9"), format: artifactFormatBzip2},
-		{name: "tool.zip", header: []byte{0x1f, 0x8b}, format: artifactFormatGzip},
-		{name: "tool", header: []byte{0x28, 0xb5, 0x2f, 0xfd}, format: artifactFormatZstandard, unsupported: true},
-		{name: "tool.zst", format: artifactFormatZstandard, unsupported: true},
+		{name: "empty", format: artifactFormatPlain},
+		{name: "script", header: []byte("#!/bin/sh\n"), format: artifactFormatPlain},
+		{name: "gzip", header: []byte{0x1f, 0x8b, 0x08}, format: artifactFormatGzip},
+		{name: "xz", header: []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}, format: artifactFormatXz},
+		{name: "bzip2", header: []byte("BZh9"), format: artifactFormatBzip2},
+		{name: "zip", header: []byte("PK\x03\x04"), format: artifactFormatZip},
+		{name: "empty zip", header: []byte("PK\x05\x06"), format: artifactFormatZip},
+		{name: "tar", header: tarHeader, format: artifactFormatTar},
+		{name: "zstandard", header: []byte{0x28, 0xb5, 0x2f, 0xfd}, format: artifactFormatZstandard},
 	} {
-		t.Run(test.name+test.format.String(), func(t *testing.T) {
-			format := artifactFormatFor(test.name, test.header)
-			if format != test.format {
-				t.Fatalf("artifactFormatFor() = %s, want %s", format, test.format)
-			}
-			err := validateArtifactFormat(format)
-			if test.unsupported && !errors.Is(err, ErrUnsupportedArtifactFormat) {
-				t.Fatalf("validateArtifactFormat() = %v, want unsupported format", err)
-			}
-			if !test.unsupported && err != nil {
-				t.Fatalf("validateArtifactFormat() = %v", err)
+		t.Run(test.name, func(t *testing.T) {
+			if format := sniffArtifactFormat(test.header); format != test.format {
+				t.Fatalf("sniffArtifactFormat() = %s, want %s", format, test.format)
 			}
 		})
 	}
@@ -54,32 +48,23 @@ func TestArtifactFormatsRecognizeOnlySupportedDecoders(t *testing.T) {
 
 func TestArtifactBudgetsAreFiniteAndTracked(t *testing.T) {
 	budgets := artifactBudgets{maxDownloadBytes: 2, maxArchiveEntries: 2, maxEntryBytes: 2, maxExpandedBytes: 3, maxNesting: 1}
-	tracker, err := newArtifactBudgetTracker(budgets)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tracker.addDownloadBytes(2); err != nil {
-		t.Fatal(err)
-	}
-	if err := tracker.addDownloadBytes(1); !errors.Is(err, ErrArtifactLimitExceeded) {
-		t.Fatalf("download limit error = %v", err)
-	}
+	tracker := newArtifactBudgetTracker(budgets)
 	if err := tracker.visitArchiveEntry(); err != nil {
 		t.Fatal(err)
 	}
 	if err := tracker.addEntryBytes(2); err != nil {
 		t.Fatal(err)
 	}
-	if err := tracker.addEntryBytes(1); !errors.Is(err, ErrArtifactLimitExceeded) {
+	if err := tracker.addEntryBytes(1); !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("per-entry limit error = %v", err)
 	}
 	if err := tracker.visitArchiveEntry(); err != nil {
 		t.Fatal(err)
 	}
-	if err := tracker.addEntryBytes(2); !errors.Is(err, ErrArtifactLimitExceeded) {
+	if err := tracker.addEntryBytes(2); !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("expanded limit error = %v", err)
 	}
-	if err := tracker.visitArchiveEntry(); !errors.Is(err, ErrArtifactLimitExceeded) {
+	if err := tracker.visitArchiveEntry(); !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("entry limit error = %v", err)
 	}
 	if err := tracker.enterArchive(); err != nil {
@@ -89,26 +74,20 @@ func TestArtifactBudgetsAreFiniteAndTracked(t *testing.T) {
 	if err := tracker.enterArchive(); err != nil {
 		t.Fatalf("archive nesting did not reset: %v", err)
 	}
-	if err := tracker.enterArchive(); !errors.Is(err, ErrArtifactLimitExceeded) {
+	if err := tracker.enterArchive(); !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("nesting limit error = %v", err)
-	}
-	if _, err := newArtifactBudgetTracker(artifactBudgets{}); err == nil {
-		t.Fatal("zero budgets were accepted")
 	}
 }
 
 func TestDefaultArtifactBudgetAllowsGooseSizedEntryButRemainsBounded(t *testing.T) {
-	tracker, err := newArtifactBudgetTracker(defaultArtifactBudgets())
-	if err != nil {
-		t.Fatal(err)
-	}
+	tracker := newArtifactBudgetTracker(defaultArtifactBudgets())
 	if err := tracker.visitArchiveEntry(); err != nil {
 		t.Fatal(err)
 	}
 	if err := tracker.addEntryBytes(300841352); err != nil {
 		t.Fatalf("Goose-sized entry rejected: %v", err)
 	}
-	if err := tracker.addEntryBytes(defaultArtifactBudgets().maxEntryBytes); !errors.Is(err, ErrArtifactLimitExceeded) {
+	if err := tracker.addEntryBytes(defaultArtifactBudgets().maxEntryBytes); !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("oversized entry error = %v, want bounded rejection", err)
 	}
 }
@@ -170,8 +149,8 @@ func TestArtifactProcessingResultReportsAllCleanupErrorsOnce(t *testing.T) {
 	})
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
-	f.repoName, f.name = "tool", fixture.name
-	result, err := f.processReleaseArtifact(download.Name(), "download")
+	f.repoName = "tool"
+	result, err := f.processReleaseArtifact(fixture.name, download.Name(), "download")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +203,7 @@ func TestArtifactInventoryClassifiesAndRejectsAliasedMembers(t *testing.T) {
 		{name: "share/completions/tool", class: artifactEntryCompletion},
 		{name: "tool.notarization.json", class: artifactEntryIgnored},
 	} {
-		entry, err := inventory.add(test.name, classifyArtifactEntry(test.name))
+		entry, err := inventory.add("", test.name, classifyArtifactEntry(test.name), false)
 		if err != nil {
 			t.Fatalf("add(%q) = %v", test.name, err)
 		}
@@ -232,7 +211,7 @@ func TestArtifactInventoryClassifiesAndRejectsAliasedMembers(t *testing.T) {
 			t.Fatalf("add(%q) class = %d, want %d", test.name, entry.class, test.class)
 		}
 	}
-	if _, err := inventory.add(`bin\tool`, artifactEntryExecutable); !errors.Is(err, ErrDuplicateArtifactMember) {
+	if _, err := inventory.add("", `bin\tool`, artifactEntryExecutable, false); !errors.Is(err, errDuplicateArtifactMember) {
 		t.Fatalf("aliased member error = %v, want duplicate", err)
 	}
 	for _, name := range []string{"../tool", "bin/../tool", "/tool", "bin//tool", "bin/C:/tool"} {
@@ -242,10 +221,10 @@ func TestArtifactInventoryClassifiesAndRejectsAliasedMembers(t *testing.T) {
 	}
 
 	caseInventory := newArtifactInventory()
-	if _, err := caseInventory.add("bin/tool", artifactEntryExecutable); err != nil {
+	if _, err := caseInventory.add("", "bin/tool", artifactEntryExecutable, false); err != nil {
 		t.Fatal(err)
 	}
-	_, err := caseInventory.add("bin/Tool", artifactEntryExecutable)
+	_, err := caseInventory.add("", "bin/Tool", artifactEntryExecutable, false)
 	if err != nil {
 		t.Fatalf("case-sensitive names should remain distinct: %v", err)
 	}
@@ -261,8 +240,8 @@ func TestProcessURLBoundsStreamingDownloadWithoutContentLength(t *testing.T) {
 	defer server.Close()
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want download limit", err)
 	}
 }
@@ -284,7 +263,7 @@ func TestProcessReaderProcessesPlainAndArchiveArtifacts(t *testing.T) {
 			f := NewFilter(&FilterOpts{NonInteractive: true})
 			f.repoName = "tool"
 			expected := sha256.Sum256(test.payload)
-			result, err := f.ProcessReader(test.artifactName, int64(len(test.payload)), bytes.NewReader(test.payload), fmt.Sprintf("%x", expected), true)
+			result, err := f.ProcessReader(test.artifactName, int64(len(test.payload)), bytes.NewReader(test.payload), fmt.Sprintf("%x", expected))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -314,17 +293,17 @@ func TestProcessReaderBoundsStreamingDownload(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessReader("tool", -1, strings.NewReader("12345"), "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessReader("tool", -1, strings.NewReader("12345"), "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessReader() error = %v, want download limit", err)
 	}
 }
 
 func TestProcessURLDelegatesAfterSingleRequest(t *testing.T) {
 	fixture := testRunnableFixture("tool")
-	originalClient := httpClient
+	originalClient := DownloadClient
 	requests := 0
-	httpClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+	DownloadClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		requests++
 		if got := req.Header.Get("Accept"); got != "application/octet-stream" {
 			t.Fatalf("Accept header = %q", got)
@@ -336,11 +315,11 @@ func TestProcessURLDelegatesAfterSingleRequest(t *testing.T) {
 			Request:       req,
 		}, nil
 	})}
-	t.Cleanup(func() { httpClient = originalClient })
+	t.Cleanup(func() { DownloadClient = originalClient })
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	result, err := f.ProcessURL(&FilteredAsset{Name: fixture.name, URL: "https://example.test/tool", ExtraHeaders: map[string]string{"Accept": "application/octet-stream"}}, "", false)
+	result, err := f.ProcessURL(&FilteredAsset{Name: fixture.name, URL: "https://example.test/tool", ExtraHeaders: map[string]string{"Accept": "application/octet-stream"}}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,8 +340,8 @@ func TestProcessURLBoundsPlainArtifactExpandedBytes(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want expanded byte limit", err)
 	}
 }
@@ -374,7 +353,7 @@ func TestProcessURLWithNilOptionsProcessesPlainArtifact(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result, err := NewFilter(nil).ProcessURL(&FilteredAsset{Name: fixture.name, URL: server.URL}, "", false)
+	result, err := NewFilter(nil).ProcessURL(&FilteredAsset{Name: fixture.name, URL: server.URL}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,8 +373,8 @@ func TestProcessURLBoundsPlainArtifactEntryBytes(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want entry byte limit", err)
 	}
 }
@@ -410,8 +389,8 @@ func TestProcessURLBoundsDecodedPayloadEntryBytes(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want decoded entry byte limit", err)
 	}
 }
@@ -427,7 +406,7 @@ func TestProcessURLCountsDecodedPlainPayloadOnce(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	result, err := f.ProcessURL(&FilteredAsset{Name: fixture.name + ".gz", URL: server.URL}, "", false)
+	result, err := f.ProcessURL(&FilteredAsset{Name: fixture.name + ".gz", URL: server.URL}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +423,7 @@ func TestProcessURLUsesEmbeddedGzipMemberIdentity(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	result, err := f.ProcessURL(&FilteredAsset{Name: fixture.name + ".gz", URL: server.URL}, "", false)
+	result, err := f.ProcessURL(&FilteredAsset{Name: fixture.name + ".gz", URL: server.URL}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +448,7 @@ func TestProcessURLDoesNotSelectExecutablesInsideCompletionArchives(t *testing.T
 			defer server.Close()
 			f := NewFilter(&FilterOpts{NonInteractive: true})
 			f.repoName = "tool"
-			_, err := f.ProcessURL(&FilteredAsset{Name: test.asset, URL: server.URL}, "", false)
+			_, err := f.ProcessURL(&FilteredAsset{Name: test.asset, URL: server.URL}, "")
 			if !errors.Is(err, ErrNoCompatibleFiles) {
 				t.Fatalf("ProcessURL() error = %v, want no compatible files", err)
 			}
@@ -489,13 +468,9 @@ func TestExecutableGzipWithMetadataMemberIsIgnoredWithoutStaging(t *testing.T) {
 	if err := download.Close(); err != nil {
 		t.Fatal(err)
 	}
-	tracker, err := newArtifactBudgetTracker(defaultArtifactBudgets())
-	if err != nil {
-		t.Fatal(err)
-	}
+	tracker := newArtifactBudgetTracker(defaultArtifactBudgets())
 	inventory := newArtifactInventory()
-	f := NewFilter(&FilterOpts{NonInteractive: true})
-	if err := f.collectArtifact(download.Name(), "tool.gz", "", t.TempDir(), tracker, inventory, new(bool), false); err != nil {
+	if err := newTestExtraction(t, tracker, inventory, t.TempDir(), download.Name()).collect(download.Name(), "tool.gz", ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(inventory.entries) != 1 || inventory.entries[0].class != artifactEntryIgnored || inventory.entries[0].stagedPath != "" {
@@ -510,7 +485,7 @@ func TestProcessURLRejectsUnsafeEmbeddedGzipMemberIdentity(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "", false)
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "")
 	if err == nil {
 		t.Fatal("ProcessURL() accepted unsafe embedded gzip member name")
 	}
@@ -526,8 +501,8 @@ func TestProcessURLRejectsConcatenatedGzipMembers(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrUnsupportedArtifactFormat) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "")
+	if !errors.Is(err, errUnsupportedArtifactFormat) {
 		t.Fatalf("ProcessURL() error = %v, want concatenated gzip rejection", err)
 	}
 }
@@ -543,7 +518,7 @@ func TestProcessReaderAcceptsUnnamedConcatenatedGzipTar(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	result, err := f.ProcessReader("tool.tar.gz", int64(len(payload)), bytes.NewReader(payload), "", false)
+	result, err := f.ProcessReader("tool.tar.gz", int64(len(payload)), bytes.NewReader(payload), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,8 +541,8 @@ func TestProcessReaderBoundsUnnamedConcatenatedGzipTarCumulatively(t *testing.T)
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessReader("tool.tar.gz", int64(len(payload)), bytes.NewReader(payload), "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessReader("tool.tar.gz", int64(len(payload)), bytes.NewReader(payload), "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessReader() error = %v, want cumulative entry limit", err)
 	}
 }
@@ -582,7 +557,7 @@ func TestProcessURLRejectsUnsafeLaterGzipMemberIdentity(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "", false)
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "")
 	if err == nil {
 		t.Fatal("ProcessURL() accepted unsafe later gzip member identity")
 	}
@@ -598,22 +573,22 @@ func TestProcessURLRejectsAliasedLaterGzipMemberIdentity(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrDuplicateArtifactMember) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.gz", URL: server.URL}, "")
+	if !errors.Is(err, errDuplicateArtifactMember) {
 		t.Fatalf("ProcessURL() error = %v, want duplicate gzip identity", err)
 	}
 }
 
 func TestProcessURLClosesInterruptedDownload(t *testing.T) {
-	originalClient := httpClient
+	originalClient := DownloadClient
 	closed := false
-	httpClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+	DownloadClient = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, ContentLength: -1, Body: &interruptedReadCloser{closed: &closed}, Request: req}, nil
 	})}
-	t.Cleanup(func() { httpClient = originalClient })
+	t.Cleanup(func() { DownloadClient = originalClient })
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool", URL: "https://example.test/tool"}, "", false)
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool", URL: "https://example.test/tool"}, "")
 	if err == nil {
 		t.Fatal("ProcessURL() succeeded after interrupted download")
 	}
@@ -640,8 +615,8 @@ func TestReleaseArtifactInventoryStagesCompletionsAndCleansUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := NewFilter(&FilterOpts{NonInteractive: true})
-	f.repoName, f.name = "tool", "tool.zip"
-	result, err := f.processReleaseArtifact(download.Name(), "download")
+	f.repoName = "tool"
+	result, err := f.processReleaseArtifact("tool.zip", download.Name(), "download")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -673,9 +648,7 @@ func TestReleaseArtifactInventoryStagesCompletionsAndCleansUp(t *testing.T) {
 }
 
 func TestProcessReleaseArtifactSelectsBundledCompletionInExecutableScope(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	for _, test := range []struct {
 		name      string
@@ -712,8 +685,8 @@ func TestProcessReleaseArtifactSelectsBundledCompletionInExecutableScope(t *test
 				BundledCompletionShell:   test.shell,
 				BundledCompletionCommand: "tool",
 			})
-			filter.repoName, filter.name = "tool", test.archive
-			result, err := filter.processReleaseArtifact(download, "download")
+			filter.repoName = "tool"
+			result, err := filter.processReleaseArtifact(test.archive, download, "download")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -734,9 +707,7 @@ func TestProcessReleaseArtifactSelectsBundledCompletionInExecutableScope(t *test
 }
 
 func TestProcessReleaseArtifactSkipsUnusableBundledCompletions(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	for _, test := range []struct {
 		name        string
@@ -751,7 +722,7 @@ func TestProcessReleaseArtifactSkipsUnusableBundledCompletions(t *testing.T) {
 		{name: "empty", command: "tool", completions: map[string]string{"share/completions/tool.bash": ""}, warn: true},
 		{name: "non utf8", command: "tool", completions: map[string]string{"share/completions/tool.bash": "\xff"}, warn: true},
 		{name: "nul", command: "tool", completions: map[string]string{"share/completions/tool.bash": "complete\x00tool"}, warn: true},
-		{name: "oversized", command: "tool", completions: map[string]string{"share/completions/tool.bash": strings.Repeat("x", bundledCompletionMaxBytes+1)}, warn: true},
+		{name: "oversized", command: "tool", completions: map[string]string{"share/completions/tool.bash": strings.Repeat("x", completion.MaxBytes+1)}, warn: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logs := captureDebugLogs(t)
@@ -761,8 +732,8 @@ func TestProcessReleaseArtifactSkipsUnusableBundledCompletions(t *testing.T) {
 			}
 			download := writeArtifactDownload(t, buildTestZipArchive(t, files))
 			filter := NewFilter(&FilterOpts{NonInteractive: true, BundledCompletionShell: "bash", BundledCompletionCommand: test.command})
-			filter.repoName, filter.name = "tool", "tool.zip"
-			result, err := filter.processReleaseArtifact(download, "download")
+			filter.repoName = "tool"
+			result, err := filter.processReleaseArtifact("tool.zip", download, "download")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -797,9 +768,7 @@ func writeArtifactDownload(t *testing.T, content []byte) string {
 }
 
 func TestProcessReleaseArtifactResolvesArchiveMembersSafely(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	process := func(t *testing.T, files []archiveTestFile, filter *Filter) (*artifactProcessingResult, error) {
 		t.Helper()
@@ -813,8 +782,8 @@ func TestProcessReleaseArtifactResolvesArchiveMembersSafely(t *testing.T) {
 		if err := download.Close(); err != nil {
 			t.Fatal(err)
 		}
-		filter.repoName, filter.name = "tool", "tool.zip"
-		return filter.processReleaseArtifact(download.Name(), "download")
+		filter.repoName = "tool"
+		return filter.processReleaseArtifact("tool.zip", download.Name(), "download")
 	}
 
 	t.Run("stored member identity outranks helper", func(t *testing.T) {
@@ -866,7 +835,7 @@ func TestProcessReleaseArtifactResolvesArchiveMembersSafely(t *testing.T) {
 			{name: "bin/tool-windows.exe", body: "#!/bin/sh\nexit 0\n"},
 			{name: "bin/not-runnable", body: "data"},
 		}
-		result, err := process(t, files, &Filter{opts: &FilterOpts{NonInteractive: true}, containedFile: `bin\tool`})
+		result, err := process(t, files, NewFilter(&FilterOpts{NonInteractive: true, AutoSelect: ":bin\\tool"}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -874,20 +843,17 @@ func TestProcessReleaseArtifactResolvesArchiveMembersSafely(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, containedFile := range []string{"../tool", "bin/tool-windows.exe", "bin/not-runnable"} {
-			_, err := process(t, files, &Filter{opts: &FilterOpts{NonInteractive: true}, containedFile: containedFile})
+			_, err := process(t, files, NewFilter(&FilterOpts{NonInteractive: true, AutoSelect: ":" + containedFile}))
 			if containedFile == "../tool" {
 				assertArchiveResolutionReason(t, err, ErrInvalidArchiveMemberSelection, ArchiveMemberInvalidSelection)
 			} else {
-				assertArchiveResolutionReason(t, err, ErrIncompatibleArchiveMemberSelection, ArchiveMemberIncompatibleSelection)
+				assertArchiveResolutionReason(t, err, nil, ArchiveMemberIncompatibleSelection)
 			}
 		}
 	})
 
 	t.Run("empty explicit member is invalid", func(t *testing.T) {
-		filter := NewFilter(&FilterOpts{NonInteractive: true})
-		if outer := filter.ParseAutoSelection("tool.zip:"); outer != "tool.zip" {
-			t.Fatalf("outer selection = %q, want tool.zip", outer)
-		}
+		filter := NewFilter(&FilterOpts{NonInteractive: true, AutoSelect: "tool.zip:"})
 		_, err := process(t, []archiveTestFile{{name: "tool", body: "#!/bin/sh\nexit 0\n"}}, filter)
 		assertArchiveResolutionReason(t, err, ErrInvalidArchiveMemberSelection, ArchiveMemberInvalidSelection)
 	})
@@ -905,11 +871,11 @@ func TestProcessReleaseArtifactResolvesArchiveMembersSafely(t *testing.T) {
 	t.Run("interactive ambiguity prompts with stable candidates", func(t *testing.T) {
 		originalInteractive, originalSelect := isInteractive, selectOption
 		isInteractive = func() bool { return true }
-		selectOption = func(_ string, options []fmt.Stringer) (interface{}, error) {
-			if options[0].String() != "one/tool" || options[1].String() != "two/tool" {
+		selectOption = func(_ string, options []string) (int, error) {
+			if options[0] != "one/tool" || options[1] != "two/tool" {
 				t.Fatalf("options = %v, %v", options[0], options[1])
 			}
-			return options[1], nil
+			return 1, nil
 		}
 		t.Cleanup(func() { isInteractive, selectOption = originalInteractive, originalSelect })
 		result, err := process(t, []archiveTestFile{{name: "two/tool", body: "#!/bin/sh\nexit 0\n"}, {name: "one/tool", body: "#!/bin/sh\nexit 0\n"}}, NewFilter(&FilterOpts{}))
@@ -924,9 +890,7 @@ func TestProcessReleaseArtifactResolvesArchiveMembersSafely(t *testing.T) {
 }
 
 func TestProcessReleaseArtifactPersistsOnlyRealArchiveMembers(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 	fixture := runnableTestFixture{name: "tool", contents: "#!/bin/sh\nexit 0\n"}
 
 	process := func(t *testing.T, name string, payload []byte, intent *config.SelectionDescriptor) (*Filter, *artifactProcessingResult, error) {
@@ -942,8 +906,8 @@ func TestProcessReleaseArtifactPersistsOnlyRealArchiveMembers(t *testing.T) {
 			t.Fatal(err)
 		}
 		filter := NewFilter(&FilterOpts{NonInteractive: true, SelectionIntent: intent})
-		filter.repoName, filter.name = "tool", name
-		result, err := filter.processReleaseArtifact(download.Name(), "download")
+		filter.repoName = "tool"
+		result, err := filter.processReleaseArtifact(name, download.Name(), "download")
 		return filter, result, err
 	}
 
@@ -958,7 +922,7 @@ func TestProcessReleaseArtifactPersistsOnlyRealArchiveMembers(t *testing.T) {
 			t.Fatalf("raw selection = intent:%#v package:%q", intent, result.final.PackagePath)
 		}
 		candidate := describeReleaseCandidate(&Asset{Name: fixture.name}, "tool")
-		if _, err := ResolvePersistedSelection([]ReleaseCandidate{candidate}, ReleaseCandidateResolutionRequest{}, intent); err != nil {
+		if _, err := resolvePersistedSelection([]ReleaseCandidate{candidate}, releaseCandidateResolutionRequest{}, intent); err != nil {
 			t.Fatalf("next raw release selection failed: %v", err)
 		}
 		_, next, err := process(t, fixture.name, []byte(fixture.contents), intent)
@@ -1030,7 +994,7 @@ func TestProcessURLRejectsMetadataSidecarsBeforeSelection(t *testing.T) {
 	for _, name := range []string{"tool.notarization.json", "tool.notarization.json.gz", "tool.notarization.json.xz", "tool.notarization.json.bz2", "tool.notarization.json.zst"} {
 		t.Run(name, func(t *testing.T) {
 			f := NewFilter(&FilterOpts{NonInteractive: true})
-			_, err := f.FilterAssets("tool", []*Asset{{Name: name, URL: "https://example.test/" + name}}, "")
+			_, err := f.FilterAssets("tool", []*Asset{{Name: name, URL: "https://example.test/" + name}})
 			if !errors.Is(err, ErrNoCompatibleFiles) {
 				t.Fatalf("FilterAssets() error = %v, want no compatible files", err)
 			}
@@ -1047,7 +1011,7 @@ func TestProcessURLRejectsCompressedMetadataSidecarBeforePayloadSelection(t *tes
 	defer server.Close()
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.notarization.json.gz", URL: server.URL}, "", false)
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.notarization.json.gz", URL: server.URL}, "")
 	if !errors.Is(err, ErrNoCompatibleFiles) {
 		t.Fatalf("ProcessURL() error = %v, want no compatible files", err)
 	}
@@ -1069,7 +1033,7 @@ func TestProcessURLOpaquePayloadUsesRunnableGate(t *testing.T) {
 			defer server.Close()
 			f := NewFilter(&FilterOpts{NonInteractive: true})
 			f.repoName = "tool"
-			result, err := f.ProcessURL(&FilteredAsset{Name: test.assetName, URL: server.URL}, "", false)
+			result, err := f.ProcessURL(&FilteredAsset{Name: test.assetName, URL: server.URL}, "")
 			if !errors.Is(err, test.want) {
 				t.Fatalf("ProcessURL() error = %v, want %v", err, test.want)
 			}
@@ -1108,7 +1072,7 @@ func TestProcessURLOpaqueArchiveNamedPayloadUsesRunnableGate(t *testing.T) {
 
 			f := NewFilter(&FilterOpts{NonInteractive: true})
 			f.repoName = "tool"
-			result, err := f.ProcessURL(&FilteredAsset{Name: assetName, URL: server.URL}, "", false)
+			result, err := f.ProcessURL(&FilteredAsset{Name: assetName, URL: server.URL}, "")
 			if !errors.Is(err, test.want) {
 				t.Fatalf("ProcessURL() error = %v, want %v", err, test.want)
 			}
@@ -1132,8 +1096,8 @@ func TestArchiveObservesDirectoriesAndNestedMembersWithoutIdentityCollisions(t *
 	defer server.Close()
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want entry limit", err)
 	}
 
@@ -1142,7 +1106,7 @@ func TestArchiveObservesDirectoriesAndNestedMembersWithoutIdentityCollisions(t *
 	outer := buildTestZipArchive(t, map[string]string{"nested.zip": string(inner)})
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(outer) }))
 	defer server.Close()
-	result, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "", false)
+	result, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1168,13 +1132,9 @@ func TestTarCountsAndValidatesNonRegularEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tracker, err := newArtifactBudgetTracker(artifactBudgets{maxDownloadBytes: 1, maxArchiveEntries: 1, maxEntryBytes: 1 << 20, maxExpandedBytes: 1 << 20, maxNesting: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := NewFilter(&FilterOpts{NonInteractive: true})
-	err = f.collectTar(bytes.NewReader(archive.Bytes()), "", t.TempDir(), tracker, newArtifactInventory(), new(bool))
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	tracker := newArtifactBudgetTracker(artifactBudgets{maxDownloadBytes: 1, maxArchiveEntries: 1, maxEntryBytes: 1 << 20, maxExpandedBytes: 1 << 20, maxNesting: 2})
+	err := newTestExtraction(t, tracker, newArtifactInventory(), t.TempDir(), "").collectFormat(artifactFormatTar, bytes.NewReader(archive.Bytes()), "tool.tar", "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("collectTar() error = %v, want non-regular entry to consume count budget", err)
 	}
 }
@@ -1195,9 +1155,9 @@ func TestArchiveRootMarkersRemainBoundedAndDoNotHideDuplicates(t *testing.T) {
 		if err := writer.Close(); err != nil {
 			t.Fatal(err)
 		}
-		tracker, _ := newArtifactBudgetTracker(defaultArtifactBudgets())
-		err := new(Filter).collectZip(bytes.NewReader(archive.Bytes()), "", t.TempDir(), tracker, newArtifactInventory(), new(bool))
-		if !errors.Is(err, ErrDuplicateArtifactMember) {
+		tracker := newArtifactBudgetTracker(defaultArtifactBudgets())
+		err := newTestExtraction(t, tracker, newArtifactInventory(), t.TempDir(), "").collectFormat(artifactFormatZip, bytes.NewReader(archive.Bytes()), "tool.zip", "")
+		if !errors.Is(err, errDuplicateArtifactMember) {
 			t.Fatalf("collectZip() error = %v, want duplicate normalized member", err)
 		}
 	})
@@ -1213,9 +1173,9 @@ func TestArchiveRootMarkersRemainBoundedAndDoNotHideDuplicates(t *testing.T) {
 		if err := writer.Close(); err != nil {
 			t.Fatal(err)
 		}
-		tracker, _ := newArtifactBudgetTracker(artifactBudgets{maxDownloadBytes: 1, maxArchiveEntries: 1, maxEntryBytes: 1, maxExpandedBytes: 1, maxNesting: 2})
-		err := new(Filter).collectTar(bytes.NewReader(archive.Bytes()), "", t.TempDir(), tracker, newArtifactInventory(), new(bool))
-		if !errors.Is(err, ErrArtifactLimitExceeded) {
+		tracker := newArtifactBudgetTracker(artifactBudgets{maxDownloadBytes: 1, maxArchiveEntries: 1, maxEntryBytes: 1, maxExpandedBytes: 1, maxNesting: 2})
+		err := newTestExtraction(t, tracker, newArtifactInventory(), t.TempDir(), "").collectFormat(artifactFormatTar, bytes.NewReader(archive.Bytes()), "tool.tar", "")
+		if !errors.Is(err, errArtifactLimitExceeded) {
 			t.Fatalf("collectTar() error = %v, want entry limit", err)
 		}
 	})
@@ -1230,9 +1190,9 @@ func TestArchiveRootMarkersRemainBoundedAndDoNotHideDuplicates(t *testing.T) {
 		if err := writer.Close(); err != nil {
 			t.Fatal(err)
 		}
-		tracker, _ := newArtifactBudgetTracker(artifactBudgets{maxDownloadBytes: 1, maxArchiveEntries: 2, maxEntryBytes: 3, maxExpandedBytes: 10, maxNesting: 2})
-		err := new(Filter).collectTar(bytes.NewReader(archive.Bytes()), "", t.TempDir(), tracker, newArtifactInventory(), new(bool))
-		if !errors.Is(err, ErrArtifactLimitExceeded) {
+		tracker := newArtifactBudgetTracker(artifactBudgets{maxDownloadBytes: 1, maxArchiveEntries: 2, maxEntryBytes: 3, maxExpandedBytes: 10, maxNesting: 2})
+		err := newTestExtraction(t, tracker, newArtifactInventory(), t.TempDir(), "").collectFormat(artifactFormatTar, bytes.NewReader(archive.Bytes()), "tool.tar", "")
+		if !errors.Is(err, errArtifactLimitExceeded) {
 			t.Fatalf("collectTar() error = %v, want byte limit", err)
 		}
 	})
@@ -1264,9 +1224,9 @@ func TestIgnoredNestedArchiveRootMarkersAreBenign(t *testing.T) {
 		{name: "metadata.tar", payload: tarArchive.Bytes()},
 		{name: "metadata.zip", payload: zipArchive.Bytes()},
 	} {
-		tracker, _ := newArtifactBudgetTracker(defaultArtifactBudgets())
-		if err := discardIgnoredArtifact(bytes.NewReader(test.payload), test.name, "ignored", tracker, newArtifactInventory()); err != nil {
-			t.Fatalf("discardIgnoredArtifact(%s) = %v", test.name, err)
+		tracker := newArtifactBudgetTracker(defaultArtifactBudgets())
+		if err := newTestExtraction(t, tracker, newArtifactInventory(), t.TempDir(), "").discard(bytes.NewReader(test.payload), test.name, "ignored"); err != nil {
+			t.Fatalf("discard(%s) = %v", test.name, err)
 		}
 	}
 }
@@ -1277,10 +1237,10 @@ func TestGzipRootNameIsNotASkippableArchiveEntry(t *testing.T) {
 	if err := os.WriteFile(download, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	tracker, _ := newArtifactBudgetTracker(defaultArtifactBudgets())
-	err := new(Filter).collectArtifact(download, "tool.gz", "", t.TempDir(), tracker, newArtifactInventory(), new(bool), false)
+	tracker := newArtifactBudgetTracker(defaultArtifactBudgets())
+	err := newTestExtraction(t, tracker, newArtifactInventory(), t.TempDir(), download).collect(download, "tool.gz", "")
 	if !errors.Is(err, errArchiveRootMember) {
-		t.Fatalf("collectArtifact() error = %v, want root-name rejection", err)
+		t.Fatalf("collect() error = %v, want root-name rejection", err)
 	}
 }
 
@@ -1302,14 +1262,10 @@ func TestTarStagesCompletionButNotIgnoredContent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tracker, err := newArtifactBudgetTracker(defaultArtifactBudgets())
-	if err != nil {
-		t.Fatal(err)
-	}
+	tracker := newArtifactBudgetTracker(defaultArtifactBudgets())
 	inventory := newArtifactInventory()
 	root := t.TempDir()
-	f := NewFilter(&FilterOpts{NonInteractive: true})
-	if err := f.collectTar(bytes.NewReader(archive.Bytes()), "", root, tracker, inventory, new(bool)); err != nil {
+	if err := newTestExtraction(t, tracker, inventory, root, "").collectFormat(artifactFormatTar, bytes.NewReader(archive.Bytes()), "tool.tar", ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, entry := range inventory.entries {
@@ -1346,15 +1302,15 @@ func TestProcessURLRejectsDuplicateArchiveIdentitiesAndZstandard(t *testing.T) {
 		body []byte
 		want error
 	}{
-		{name: "duplicate", body: archive.Bytes(), want: ErrDuplicateArtifactMember},
-		{name: "zstandard", body: []byte{0x28, 0xb5, 0x2f, 0xfd}, want: ErrUnsupportedArtifactFormat},
+		{name: "duplicate", body: archive.Bytes(), want: errDuplicateArtifactMember},
+		{name: "zstandard", body: []byte{0x28, 0xb5, 0x2f, 0xfd}, want: errUnsupportedArtifactFormat},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(test.body) }))
 			defer server.Close()
 			f := NewFilter(&FilterOpts{NonInteractive: true})
 			f.repoName = "tool"
-			_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "", false)
+			_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
 			if !errors.Is(err, test.want) {
 				t.Fatalf("ProcessURL() error = %v, want %v", err, test.want)
 			}
@@ -1371,8 +1327,8 @@ func TestProcessURLBoundsCompressedArchiveNesting(t *testing.T) {
 	defer server.Close()
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.tar.gz", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.tar.gz", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want nesting limit", err)
 	}
 }
@@ -1389,8 +1345,8 @@ func TestProcessURLCountsIgnoredArchiveEntryBytes(t *testing.T) {
 	defer server.Close()
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want ignored entry limit", err)
 	}
 }
@@ -1407,8 +1363,8 @@ func TestIgnoredCompressedArchiveMemberBoundsDecodedBytes(t *testing.T) {
 	defer server.Close()
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want decoded ignored expansion limit", err)
 	}
 }
@@ -1425,8 +1381,8 @@ func TestIgnoredCompressedArchiveMemberBoundsNesting(t *testing.T) {
 	defer server.Close()
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "", false)
-	if !errors.Is(err, ErrArtifactLimitExceeded) {
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
+	if !errors.Is(err, errArtifactLimitExceeded) {
 		t.Fatalf("ProcessURL() error = %v, want ignored nesting limit", err)
 	}
 }
@@ -1448,8 +1404,8 @@ func TestIgnoredCompressedArchiveMemberIsNotStaged(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := NewFilter(&FilterOpts{NonInteractive: true})
-	f.repoName, f.name = "tool", "tool.zip"
-	result, err := f.processReleaseArtifact(download.Name(), "download")
+	f.repoName = "tool"
+	result, err := f.processReleaseArtifact("tool.zip", download.Name(), "download")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1480,7 +1436,7 @@ func TestIgnoredCompressedArchiveMemberRejectsUnsafeEmbeddedIdentity(t *testing.
 			defer server.Close()
 			f := NewFilter(&FilterOpts{NonInteractive: true})
 			f.repoName = "tool"
-			_, err := f.ProcessURL(&FilteredAsset{Name: test.asset, URL: server.URL}, "", false)
+			_, err := f.ProcessURL(&FilteredAsset{Name: test.asset, URL: server.URL}, "")
 			if err == nil {
 				t.Fatal("ProcessURL() accepted unsafe ignored gzip member identity")
 			}
@@ -1498,7 +1454,7 @@ func TestIgnoredCompressedArchiveMemberRejectsConcatenatedGzipMembers(t *testing
 	defer server.Close()
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "", false)
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
 	if err == nil {
 		t.Fatal("ProcessURL() accepted unsafe later ignored gzip member identity")
 	}
@@ -1542,4 +1498,10 @@ func tarPayload(t *testing.T, files map[string]string) []byte {
 		t.Fatal(err)
 	}
 	return archive.Bytes()
+}
+
+// newTestExtraction starts an extraction of the download at path.
+func newTestExtraction(t *testing.T, tracker *artifactBudgetTracker, inventory *artifactInventory, root, download string) *extraction {
+	t.Helper()
+	return &extraction{filter: NewFilter(&FilterOpts{NonInteractive: true}), root: root, download: download, tracker: tracker, inventory: inventory}
 }

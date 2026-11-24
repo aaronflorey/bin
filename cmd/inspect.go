@@ -1,17 +1,18 @@
 package cmd
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/aaronflorey/bin/pkg/assets"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
 	"github.com/spf13/cobra"
+	"mvdan.cc/xurls/v2"
 )
 
 const inspectSchemaVersion = 1
@@ -23,9 +24,8 @@ const (
 )
 
 type inspectCmd struct {
-	cmd         *cobra.Command
-	opts        inspectOpts
-	newProvider providerFactory
+	cmd  *cobra.Command
+	opts inspectOpts
 }
 
 type inspectOpts struct {
@@ -34,7 +34,7 @@ type inspectOpts struct {
 }
 
 func newInspectCmd() *inspectCmd {
-	root := &inspectCmd{newProvider: newProviderWithPolicy}
+	root := &inspectCmd{}
 	cmd := &cobra.Command{
 		Use:   "inspect <source>",
 		Short: "Report artifact resolution without installing",
@@ -51,6 +51,7 @@ func newInspectCmd() *inspectCmd {
 	}
 
 	root.cmd = cmd
+	markReadOnly(cmd)
 	cmd.Flags().BoolVar(&root.opts.json, "json", false, "Emit the stable JSON report on stdout (required)")
 	cmd.Flags().StringVarP(&root.opts.provider, "provider", "p", "", "Forces a specific read-only provider")
 	return root
@@ -66,12 +67,9 @@ func (root *inspectCmd) run(cmd *cobra.Command, args []string) (err error) {
 		return err
 	}
 
-	resolved, err := resolveFetchRequest(source, root.opts.provider, providers.FetchOpts{NonInteractive: true})
-	if err != nil {
-		return redactInspectError(err)
-	}
+	resolved := resolveFetchRequest(source, root.opts.provider, providers.FetchOpts{NonInteractive: true})
 
-	provider, err := root.newProvider(resolved.url, root.opts.provider)
+	provider, err := newProvider(resolved.url, root.opts.provider)
 	if err != nil {
 		return redactInspectError(err)
 	}
@@ -84,42 +82,26 @@ func (root *inspectCmd) run(cmd *cobra.Command, args []string) (err error) {
 		// resources; close it on success and on report encoding or write failure.
 		// Surface close failures on the diagnostic channel instead of stdout.
 		defer func() {
-			if closeErr := closeFetchedFile(file); closeErr != nil {
+			if closeErr := file.Close(); closeErr != nil {
 				err = errors.Join(err, closeErr)
 			}
 		}()
 	}
 
 	report := buildInspectReport(resolved.url, provider.GetID(), file, fetchErr)
-	return writeInspectReport(cmd, report)
-}
-
-var inspectReadOnlyProviders = map[string]struct{}{
-	"github":    {},
-	"gitlab":    {},
-	"codeberg":  {},
-	"hashicorp": {},
-	"generic":   {},
+	if err := writeJSON(cmd.OutOrStdout(), report); err != nil {
+		return fmt.Errorf("write inspect report: %w", err)
+	}
+	return nil
 }
 
 // validateInspectSource rejects effectful sources and forced providers before
 // any provider construction, version discovery, fetch, or process execution.
 func validateInspectSource(source, provider string) error {
-	lower := strings.ToLower(source)
-	switch {
-	case strings.HasPrefix(lower, "docker://"):
-		return fmt.Errorf("inspect does not support docker:// sources: image pulls are effectful")
-	case strings.HasPrefix(lower, "goinstall://"):
-		return fmt.Errorf("inspect does not support goinstall:// sources: builds execute processes")
+	if effect := providers.SideEffect(source, provider); effect != "" {
+		return fmt.Errorf("inspect does not support this source: %s", effect)
 	}
-
-	switch provider {
-	case "":
-		return nil
-	case "docker", "goinstall":
-		return fmt.Errorf("inspect does not support the %q provider: it is effectful", provider)
-	}
-	if _, ok := inspectReadOnlyProviders[provider]; !ok {
+	if provider != "" && !providers.KnownID(provider) {
 		return fmt.Errorf("unsupported inspect provider %q", provider)
 	}
 	return nil
@@ -294,8 +276,6 @@ func (r *inspectReport) applyEvidence(evidence *assets.ArtifactEvidence) {
 	r.Reason = inspectReason(evidence)
 }
 
-// applyProviderIntegrity reports the provider's structured download and
-// installed integrity decisions, the same records installation persists.
 func (r *inspectReport) applyProviderIntegrity(file *providers.File) {
 	if file == nil {
 		return
@@ -312,10 +292,8 @@ func (r *inspectReport) applyProviderIntegrity(file *providers.File) {
 	r.Integrity.Installed = installed
 }
 
-// inspectIntegrityRecord copies a provider integrity decision into its
-// serializable form, redacting any URL material a source field might carry.
-func inspectIntegrityRecord(record *providers.IntegrityRecord) *config.IntegrityRecord {
-	decision := configIntegrityRecord(record)
+func inspectIntegrityRecord(record *config.IntegrityRecord) *config.IntegrityRecord {
+	decision := config.CloneIntegrityRecord(record)
 	if decision == nil {
 		return nil
 	}
@@ -324,9 +302,6 @@ func inspectIntegrityRecord(record *providers.IntegrityRecord) *config.Integrity
 }
 
 func inspectReason(evidence *assets.ArtifactEvidence) string {
-	if evidence == nil {
-		return ""
-	}
 	switch {
 	case evidence.Release.Reason != "":
 		return string(evidence.Release.Reason)
@@ -337,20 +312,16 @@ func inspectReason(evidence *assets.ArtifactEvidence) string {
 	}
 }
 
-func writeInspectReport(cmd *cobra.Command, report inspectReport) error {
-	encoded, err := json.MarshalIndent(report, "", "  ")
+// inspectURLPattern finds URLs of any scheme in diagnostic text, since an
+// error can quote a source such as docker:// or goinstall:// that carries
+// credentials.
+var inspectURLPattern = sync.OnceValue(func() *regexp.Regexp {
+	pattern, err := xurls.StrictMatchingScheme(`[a-zA-Z][a-zA-Z0-9+.\-]*://`)
 	if err != nil {
-		return fmt.Errorf("encode inspect report: %w", err)
+		panic(err)
 	}
-	payload := append(encoded, '\n')
-
-	if _, err := cmd.OutOrStdout().Write(payload); err != nil {
-		return fmt.Errorf("write inspect report: %w", err)
-	}
-	return nil
-}
-
-var inspectURLPattern = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s"'<>]+`)
+	return pattern
+})
 
 // inspectRedactedError preserves a returned error's identity while exposing
 // only a redacted message, so diagnostics cannot leak URL secrets.
@@ -359,7 +330,6 @@ type inspectRedactedError struct{ err error }
 func (e *inspectRedactedError) Error() string { return redactText(e.err.Error()) }
 func (e *inspectRedactedError) Unwrap() error { return e.err }
 
-// redactInspectError wraps err only when redaction changes its message.
 func redactInspectError(err error) error {
 	if err == nil {
 		return nil
@@ -376,43 +346,34 @@ func redactText(text string) string {
 	if text == "" {
 		return ""
 	}
-	return inspectURLPattern.ReplaceAllStringFunc(text, redactURL)
+	return inspectURLPattern().ReplaceAllStringFunc(text, redactURL)
 }
 
 // redactURL strips userinfo, query, and fragment material from a single URL or
-// URL-like source. Invalid inputs fall back to cutting at the first query or
-// fragment marker.
+// URL-like source. net/url's Redacted is not enough: it keeps the username,
+// query and fragment, where signed download URLs carry their secrets. Invalid
+// inputs fall back to cutting at the first query or fragment marker.
 func redactURL(raw string) string {
-	core, suffix := splitTrailingPunctuation(raw)
 	// A bare "user:pass@host/path" parses as scheme "user" with an opaque body,
 	// so strip that userinfo before parsing.
-	if !strings.Contains(core, "://") {
-		if at := strings.IndexByte(core, '@'); at >= 0 {
-			if slash := strings.IndexByte(core, '/'); slash == -1 || at < slash {
-				core = core[at+1:]
+	if !strings.Contains(raw, "://") {
+		if at := strings.IndexByte(raw, '@'); at >= 0 {
+			if slash := strings.IndexByte(raw, '/'); slash == -1 || at < slash {
+				raw = raw[at+1:]
 			}
 		}
 	}
-	parsed, err := url.Parse(core)
+	parsed, err := url.Parse(raw)
 	if err != nil {
-		return stripURLSecrets(core) + suffix
+		if i := strings.IndexAny(raw, "?#"); i >= 0 {
+			raw = raw[:i]
+		}
+		return raw
 	}
 	parsed.User = nil
 	parsed.RawQuery = ""
 	parsed.ForceQuery = false
 	parsed.Fragment = ""
 	parsed.RawFragment = ""
-	return parsed.String() + suffix
-}
-
-func splitTrailingPunctuation(raw string) (string, string) {
-	trimmed := strings.TrimRight(raw, ".,;:!?)]}")
-	return trimmed, raw[len(trimmed):]
-}
-
-func stripURLSecrets(raw string) string {
-	if index := strings.IndexAny(raw, "?#"); index >= 0 {
-		return raw[:index]
-	}
-	return raw
+	return parsed.String()
 }

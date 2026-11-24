@@ -1,38 +1,34 @@
 package cmd
 
 import (
-	"os"
+	"maps"
+	"slices"
 
+	"github.com/aaronflorey/bin/pkg/completion"
 	"github.com/aaronflorey/bin/pkg/config"
-	"github.com/aaronflorey/bin/pkg/prompt"
 	"github.com/caarlos0/log"
 	"github.com/spf13/cobra"
 )
 
 type pruneCmd struct {
-	cmd  *cobra.Command
-	opts pruneOpts
-}
-
-type pruneOpts struct {
+	cmd   *cobra.Command
 	force bool
 }
 
 func newPruneCmd() *pruneCmd {
 	root := &pruneCmd{}
-	// nolint: dupl
 	cmd := &cobra.Command{
 		Use:           "prune",
 		Short:         "Prunes binaries that no longer exist in the system",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := config.Get()
+			bins := config.Get().Bins
 
 			pathsToDel := []string{}
-			for _, b := range cfg.Bins {
-				ep := expandTrackedBinaryPath(b.Path)
-				if _, err := os.Stat(ep); os.IsNotExist(err) {
+			for _, key := range slices.Sorted(maps.Keys(bins)) {
+				b := bins[key]
+				if ep := b.ExpandedPath(); pathMissing(ep) {
 					log.Infof("%s not found removing", ep)
 					pathsToDel = append(pathsToDel, b.Path)
 				}
@@ -42,19 +38,18 @@ func newPruneCmd() *pruneCmd {
 				return nil
 			}
 
-			if !root.opts.force {
-				err := prompt.Confirm("The following paths will be removed. Continue?")
-				if err != nil {
+			if !root.force {
+				if err := confirmPrompt("The following paths will be removed. Continue?"); err != nil {
 					return err
 				}
 			}
 
-			return config.RemoveBinariesLocked(pathsToDel, cleanupManagedCompletions)
+			return config.RemoveBinariesLocked(pathsToDel, completion.Cleanup)
 		},
 	}
 
 	root.cmd = cmd
 	enableSpinner(root.cmd)
-	root.cmd.Flags().BoolVarP(&root.opts.force, "force", "f", false, "Bypass confirmation prompt")
+	root.cmd.Flags().BoolVarP(&root.force, "force", "f", false, "Bypass confirmation prompt")
 	return root
 }

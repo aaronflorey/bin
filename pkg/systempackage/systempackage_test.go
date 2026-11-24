@@ -1,6 +1,9 @@
 package systempackage
 
-import "testing"
+import (
+	"os/exec"
+	"testing"
+)
 
 func TestDetectType(t *testing.T) {
 	tests := []struct {
@@ -40,5 +43,51 @@ func TestIsKnownType(t *testing.T) {
 	}
 	if IsKnownType("msi") {
 		t.Fatal("did not expect msi to be recognized")
+	}
+}
+
+func TestRecognisedButUninstallablePackages(t *testing.T) {
+	for name, wantOS := range map[string]string{
+		"tool.msi":                    "windows",
+		"tool-1.0-x86_64.pkg.tar.gz":  "linux",
+		"tool-1.0-x86_64.pkg.tar.zst": "linux",
+		"tool.deb":                    "linux",
+		"tool.tar.gz":                 "",
+	} {
+		if got := FileOS(name); got != wantOS {
+			t.Errorf("FileOS(%q) = %q, want %q", name, got, wantOS)
+		}
+	}
+	for _, name := range []string{"tool.msi", "tool-1.0-x86_64.pkg.tar.gz"} {
+		if packageType, ok := DetectType(name); ok {
+			t.Errorf("DetectType(%q) = %q, want no installable type", name, packageType)
+		}
+	}
+}
+
+func TestManagerAvailableLooksUpTheTypesManager(t *testing.T) {
+	original := LookPath
+	t.Cleanup(func() { LookPath = original })
+
+	var looked []string
+	LookPath = func(file string) (string, error) {
+		looked = append(looked, file)
+		if file == "dpkg" {
+			return "/usr/bin/dpkg", nil
+		}
+		return "", exec.ErrNotFound
+	}
+
+	if !ManagerAvailable("deb") {
+		t.Error("deb should be available when dpkg is on PATH")
+	}
+	if ManagerAvailable("rpm") {
+		t.Error("rpm should be unavailable when its manager is missing")
+	}
+	if ManagerAvailable("zip") {
+		t.Error("an unknown type has no manager")
+	}
+	if len(looked) != 2 {
+		t.Errorf("looked up %v, want only the deb and rpm managers", looked)
 	}
 }

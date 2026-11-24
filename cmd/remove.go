@@ -3,28 +3,24 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
-	"strings"
+	"slices"
 
+	"github.com/aaronflorey/bin/pkg/binfs"
+	"github.com/aaronflorey/bin/pkg/completion"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/prompt"
 	"github.com/aaronflorey/bin/pkg/providers"
+	"github.com/caarlos0/log"
 	"github.com/spf13/cobra"
 )
 
 type removeCmd struct {
 	cmd           *cobra.Command
-	opts          removeOpts
-	newProvider   providerFactory
+	yes           bool
 	selectTargets func(string, []prompt.MultiSelectOption) ([]string, error)
-	isInteractive func() bool
-}
-
-type removeOpts struct {
-	yes bool
 }
 
 type removeTarget struct {
@@ -34,12 +30,7 @@ type removeTarget struct {
 }
 
 func newRemoveCmd() *removeCmd {
-	root := &removeCmd{
-		newProvider:   providers.New,
-		selectTargets: prompt.SelectMultiple,
-		isInteractive: prompt.IsInteractive,
-	}
-	// nolint: dupl
+	root := &removeCmd{selectTargets: prompt.SelectMultiple}
 	cmd := &cobra.Command{
 		Use:           "remove [<name> | <paths...>]",
 		Aliases:       []string{"rm", "r", "uninstall"},
@@ -48,9 +39,7 @@ func newRemoveCmd() *removeCmd {
 		Args:          cobra.ArbitraryArgs,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg := config.Get()
-
-			targets, err := root.resolveTargets(cmd, cfg.Bins, args)
+			targets, err := root.resolveTargets(cmd, config.Get().Bins, args)
 			if err != nil {
 				return err
 			}
@@ -66,15 +55,10 @@ func newRemoveCmd() *removeCmd {
 			if err != nil {
 				return err
 			}
-			if len(selected) != len(targets) {
-				filtered := targets[:0]
-				for _, target := range targets {
-					if _, ok := selected[target.configPath]; ok {
-						filtered = append(filtered, target)
-					}
-				}
-				targets = filtered
-			}
+			targets = slices.DeleteFunc(targets, func(target removeTarget) bool {
+				_, ok := selected[target.configPath]
+				return !ok
+			})
 			if len(targets) == 0 {
 				return nil
 			}
@@ -82,63 +66,65 @@ func newRemoveCmd() *removeCmd {
 				return err
 			}
 
-			// Execute pre-remove hooks before any changes
-			if err := config.ExecuteHooks(config.GetHooks(config.PreRemove)); err != nil {
+			if err := config.RunHooks(config.PreRemove); err != nil {
 				return err
 			}
 
 			for _, target := range targets {
-				strategy := lifecycleForMode(target.binary.InstallMode)
-				if strategy.uninstall != nil {
-					if !root.opts.yes {
-						if !root.isInteractive() {
-							return fmt.Errorf("system-package removal requires --yes in non-interactive mode")
-						}
-						if err := prompt.Confirm(fmt.Sprintf("Uninstall system package backing %s?", target.binary.Path)); err != nil {
-							return err
-						}
-					}
-
-					if err := strategy.uninstall(target.binary); err != nil {
-						return err
-					}
-					if err := config.RemoveBinaries([]string{target.configPath}); err != nil {
+				if target.binary.IsSystemPackage() {
+					if err := root.removeSystemPackage(target); err != nil {
 						return err
 					}
 					continue
 				}
-
-				p, err := root.newProvider(target.binary.URL, target.binary.Provider)
-				if err != nil {
-					fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not initialize provider cleanup for %s: %v\n", target.binary.Path, err)
-				} else {
-					err = p.Cleanup(&providers.CleanupOpts{Version: target.binary.Version, Path: target.deletePath})
-					if err != nil {
-						return fmt.Errorf("cleanup failed for %s: %w", target.binary.Path, err)
-					}
-				}
-
-				fs := &binaryFilesystem{nonInteractive: !root.isInteractive()}
-				if _, err := fs.run("remove", target.deletePath); err != nil && !os.IsNotExist(err) {
-					return fmt.Errorf("error removing path %s: %w", target.deletePath, err)
-				}
-
-				if err := config.RemoveBinariesLocked([]string{target.configPath}, cleanupManagedCompletions); err != nil {
+				if err := root.removeDirectBinary(target); err != nil {
 					return err
 				}
 			}
 
-			if err := config.ExecuteHooks(config.GetHooks(config.PostRemove)); err != nil {
-				return err
-			}
-			return nil
+			return config.RunHooks(config.PostRemove)
 		},
 	}
 
 	root.cmd = cmd
-	root.cmd.Flags().BoolVarP(&root.opts.yes, "yes", "y", false, "Assume yes for system package uninstall confirmation")
+	root.cmd.Flags().BoolVarP(&root.yes, "yes", "y", false, "Assume yes for system package uninstall confirmation")
 	enableSpinner(root.cmd)
 	return root
+}
+
+func (root *removeCmd) removeSystemPackage(target removeTarget) error {
+	if !root.yes {
+		if !isPromptInteractive() {
+			return fmt.Errorf("system-package removal requires --yes in non-interactive mode")
+		}
+		if err := confirmPrompt(fmt.Sprintf("Uninstall system package backing %s?", target.binary.Path)); err != nil {
+			return err
+		}
+	}
+
+	if err := uninstallSystemPackage(target.binary); err != nil {
+		return err
+	}
+	return config.RemoveBinariesLocked([]string{target.configPath}, nil)
+}
+
+func (root *removeCmd) removeDirectBinary(target removeTarget) error {
+	if providers.NeedsCleanup(target.binary.URL, target.binary.Provider) {
+		p, err := newProvider(target.binary.URL, target.binary.Provider)
+		if err != nil {
+			log.Warnf("could not initialize provider cleanup for %s: %v", target.binary.Path, err)
+		} else if cleaner, ok := p.(providers.CleanupProvider); ok {
+			if err := cleaner.Cleanup(&providers.CleanupOpts{Version: target.binary.Version}); err != nil {
+				return fmt.Errorf("cleanup failed for %s: %w", target.binary.Path, err)
+			}
+		}
+	}
+
+	if err := binfs.New(false).Remove(target.deletePath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("error removing path %s: %w", target.deletePath, err)
+	}
+
+	return config.RemoveBinariesLocked([]string{target.configPath}, completion.Cleanup)
 }
 
 func (root *removeCmd) resolveTargets(cmd *cobra.Command, bins map[string]*config.Binary, args []string) ([]removeTarget, error) {
@@ -147,104 +133,57 @@ func (root *removeCmd) resolveTargets(cmd *cobra.Command, bins map[string]*confi
 			return nil, nil
 		}
 
-		if !root.isInteractive() {
+		if !isPromptInteractive() {
 			return nil, fmt.Errorf("remove without arguments requires an interactive terminal")
 		}
 
-		selectionOptions := makeRemoveSelectionOptions(bins)
-		selected, err := root.selectTargets("Select binaries to remove", selectionOptions)
+		selected, err := root.selectTargets("Select binaries to remove", makeRemoveSelectionOptions(bins))
 		if err != nil {
 			return nil, err
 		}
 
-		return resolveTargetsFromConfigPaths(bins, selected), nil
+		return removeTargetsForPaths(bins, selected), nil
 	}
 
-	resolvedPaths := map[string]string{}
-	targets := make([]removeTarget, 0, len(args))
-	seen := map[string]struct{}{}
-
-	for _, p := range args {
-		bp, ok := resolvedPaths[p]
-		if !ok {
-			var err error
-			bp, err = getBinPath(p)
-
-			notFound := errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist)
-			notManaged := err != nil && strings.Contains(err.Error(), "not managed by bin")
-			if notFound || notManaged {
-				aliasPath, aliasErr := findManagedBinByAlias(bins, p)
-				if aliasErr != nil {
-					return nil, aliasErr
-				}
-				if aliasPath != "" {
-					bp = aliasPath
-					err = nil
-				}
-				if err != nil {
-					if notFound {
-						fmt.Fprintf(cmd.ErrOrStderr(), "binary %s not found in PATH, skipping\n", p)
-					} else {
-						fmt.Fprintf(cmd.ErrOrStderr(), "binary %s is not managed by bin, skipping\n", p)
-					}
-					continue
-				}
-			}
-			if err != nil {
-				return nil, err
-			}
-
-			resolvedPaths[p] = bp
+	// Unlike update, an argument that is not found or not managed is skipped
+	// with a warning, so one typo does not stop the rest from being removed.
+	var selected []string
+	for _, arg := range args {
+		path, err := lookupManagedBinary(bins, arg)
+		switch {
+		case errors.Is(err, errNotManaged):
+			fmt.Fprintf(cmd.ErrOrStderr(), "binary %s is not managed by bin, skipping\n", arg)
+		case isNotFound(err):
+			fmt.Fprintf(cmd.ErrOrStderr(), "binary %s not found in PATH, skipping\n", arg)
+		case err != nil:
+			return nil, err
+		default:
+			selected = append(selected, path)
 		}
-
-		configPath := bp
-		bin, ok := bins[configPath]
-		if !ok {
-			configPath = os.ExpandEnv(bp)
-			bin, ok = bins[configPath]
-		}
-		if !ok {
-			fmt.Fprintf(cmd.ErrOrStderr(), "binary %s is not managed by bin, skipping\n", p)
-			continue
-		}
-		if _, duplicate := seen[configPath]; duplicate {
-			continue
-		}
-
-		seen[configPath] = struct{}{}
-		targets = append(targets, removeTarget{configPath: configPath, deletePath: expandTrackedBinaryPath(bin.Path), binary: bin})
 	}
 
-	return targets, nil
+	return removeTargetsForPaths(bins, selected), nil
 }
 
 func makeRemoveSelectionOptions(bins map[string]*config.Binary) []prompt.MultiSelectOption {
-	paths := make([]string, 0, len(bins))
-	for p := range bins {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
-
-	options := make([]prompt.MultiSelectOption, 0, len(paths))
-	for _, p := range paths {
+	options := make([]prompt.MultiSelectOption, 0, len(bins))
+	for _, p := range slices.Sorted(maps.Keys(bins)) {
 		b := bins[p]
-		expanded := expandTrackedBinaryPath(b.Path)
-		name := filepath.Base(expanded)
-		label := fmt.Sprintf("%s (%s)", name, expanded)
-		if effectiveInstallMode(b.InstallMode) == installModeSystemPackage {
-			label = fmt.Sprintf("%s [system-package]", label)
+		expanded := b.ExpandedPath()
+		label := fmt.Sprintf("%s (%s)", filepath.Base(expanded), expanded)
+		if b.IsSystemPackage() {
+			label += " [system-package]"
 		}
 
-		options = append(options, prompt.MultiSelectOption{
-			Label: label,
-			Value: p,
-		})
+		options = append(options, prompt.MultiSelectOption{Label: label, Value: p})
 	}
 
 	return options
 }
 
-func resolveTargetsFromConfigPaths(bins map[string]*config.Binary, configPaths []string) []removeTarget {
+// removeTargetsForPaths returns one target per distinct managed config path,
+// in the order given.
+func removeTargetsForPaths(bins map[string]*config.Binary, configPaths []string) []removeTarget {
 	targets := make([]removeTarget, 0, len(configPaths))
 	seen := map[string]struct{}{}
 
@@ -260,7 +199,7 @@ func resolveTargetsFromConfigPaths(bins map[string]*config.Binary, configPaths [
 		seen[configPath] = struct{}{}
 		targets = append(targets, removeTarget{
 			configPath: configPath,
-			deletePath: expandTrackedBinaryPath(bin.Path),
+			deletePath: bin.ExpandedPath(),
 			binary:     bin,
 		})
 	}

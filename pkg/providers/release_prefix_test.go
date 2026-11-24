@@ -88,8 +88,8 @@ func TestMatchesReleaseTagPrefix_LegacyAndLaneAwareCompatibility(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := MatchesReleaseTagPrefix(tt.tag, tt.prefix); got != tt.want {
-				t.Fatalf("MatchesReleaseTagPrefix(%q, %q) = %v, want %v", tt.tag, tt.prefix, got, tt.want)
+			if got := matchesReleaseTagPrefix(tt.tag, tt.prefix); got != tt.want {
+				t.Fatalf("matchesReleaseTagPrefix(%q, %q) = %v, want %v", tt.tag, tt.prefix, got, tt.want)
 			}
 		})
 	}
@@ -121,7 +121,7 @@ func TestEffectiveReleaseTagPrefix_PreservesStableAndConvertsLegacyPrereleasePre
 	}
 }
 
-func TestSelectReleaseByPrefix_SeparatesStableFromPrereleaseLanes(t *testing.T) {
+func TestLatestInLane_SeparatesStableFromPrereleaseLanes(t *testing.T) {
 	releases := []*ReleaseInfo{
 		{Version: "1.3.0"},
 		{Version: "v2.22.0-alpha.1"},
@@ -151,13 +151,76 @@ func TestSelectReleaseByPrefix_SeparatesStableFromPrereleaseLanes(t *testing.T) 
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := SelectReleaseByPrefix(releases, tt.prefix)
-			if got == nil {
-				t.Fatalf("SelectReleaseByPrefix(..., %q) = nil, want version %q", tt.prefix, tt.want)
+			got, err := LatestInLane(&laneProvider{releases: releases}, tt.prefix)
+			if err != nil {
+				t.Fatalf("LatestInLane(..., %q) = %v, want version %q", tt.prefix, err, tt.want)
 			}
 			if got.Version != tt.want {
-				t.Fatalf("SelectReleaseByPrefix(..., %q) = %q, want %q", tt.prefix, got.Version, tt.want)
+				t.Fatalf("LatestInLane(..., %q) = %q, want %q", tt.prefix, got.Version, tt.want)
 			}
 		})
+	}
+}
+
+// laneProvider is a provider with a fixed release history.
+type laneProvider struct {
+	releases []*ReleaseInfo
+	limit    int
+}
+
+func (p *laneProvider) Fetch(*FetchOpts) (*File, error) { return nil, nil }
+func (p *laneProvider) GetID() string                   { return "lane" }
+func (p *laneProvider) GetLatestVersion() (*ReleaseInfo, error) {
+	return &ReleaseInfo{Version: "latest"}, nil
+}
+
+func (p *laneProvider) ListReleases(limit int) ([]*ReleaseInfo, error) {
+	p.limit = limit
+	return p.releases, nil
+}
+
+// noHistoryProvider cannot list releases.
+type noHistoryProvider struct{}
+
+func (noHistoryProvider) Fetch(*FetchOpts) (*File, error) { return nil, nil }
+func (noHistoryProvider) GetID() string                   { return "nohistory" }
+func (noHistoryProvider) GetLatestVersion() (*ReleaseInfo, error) {
+	return &ReleaseInfo{Version: "latest"}, nil
+}
+
+func TestLatestInLaneAppliesFetchRules(t *testing.T) {
+	releases := []*ReleaseInfo{{Version: "v2.0.0"}, {Version: "beta1-x"}}
+
+	t.Run("lists the same number of releases as fetch", func(t *testing.T) {
+		p := &laneProvider{releases: releases}
+		if _, err := LatestInLane(p, "v"); err != nil || p.limit != defaultReleaseHistoryLimit {
+			t.Fatalf("err = %v, limit = %d", err, p.limit)
+		}
+	})
+	t.Run("a lane without releases is an error, not up to date", func(t *testing.T) {
+		if got, err := LatestInLane(&laneProvider{releases: releases}, "rc"); err == nil {
+			t.Fatalf("got %v, want error", got)
+		}
+	})
+	t.Run("empty lane means latest", func(t *testing.T) {
+		got, err := LatestInLane(&laneProvider{releases: releases}, "")
+		if err != nil || got.Version != "latest" {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	})
+	t.Run("provider without history ignores the lane", func(t *testing.T) {
+		got, err := LatestInLane(noHistoryProvider{}, "beta1")
+		if err != nil || got.Version != "latest" {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	})
+}
+
+func TestReleaseLanePrefixNamesTheBareLaneExplicitly(t *testing.T) {
+	if got := ReleaseLanePrefix(""); got != BareReleaseTagPrefix {
+		t.Fatalf("ReleaseLanePrefix(\"\") = %q, want %q", got, BareReleaseTagPrefix)
+	}
+	if got := ReleaseLanePrefix("pi-v"); got != "pi-v" {
+		t.Fatalf("ReleaseLanePrefix(pi-v) = %q", got)
 	}
 }

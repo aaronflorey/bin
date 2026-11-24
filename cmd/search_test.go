@@ -14,14 +14,14 @@ import (
 func TestSearchJoinsQueryAndRendersRepositoryMetadata(t *testing.T) {
 	search := newSearchCmd()
 	var gotQuery string
-	search.searchRepositories = func(query string) ([]providers.GitHubRepository, error) {
+	stubSearch(t, func(query string) ([]providers.GitHubRepository, error) {
 		gotQuery = query
 		return []providers.GitHubRepository{{
 			FullName:    "acme/termfm",
 			Stars:       123,
 			Description: "A terminal file manager",
 		}}, nil
-	}
+	})
 	var output bytes.Buffer
 	search.cmd.SetOut(&output)
 	search.cmd.SetArgs([]string{"terminal", "file", "manager", "language:go", "stars:>100"})
@@ -46,7 +46,7 @@ func TestSearchJoinsQueryAndRendersRepositoryMetadata(t *testing.T) {
 
 func TestSearchPrintsFriendlyEmptyResult(t *testing.T) {
 	search := newSearchCmd()
-	search.searchRepositories = func(string) ([]providers.GitHubRepository, error) { return nil, nil }
+	stubSearch(t, func(string) ([]providers.GitHubRepository, error) { return nil, nil })
 	var output bytes.Buffer
 	search.cmd.SetOut(&output)
 	search.cmd.SetArgs([]string{"no", "matches"})
@@ -62,7 +62,7 @@ func TestSearchPrintsFriendlyEmptyResult(t *testing.T) {
 func TestSearchPropagatesSearchErrors(t *testing.T) {
 	wantErr := errors.New("GitHub unavailable")
 	search := newSearchCmd()
-	search.searchRepositories = func(string) ([]providers.GitHubRepository, error) { return nil, wantErr }
+	stubSearch(t, func(string) ([]providers.GitHubRepository, error) { return nil, wantErr })
 	search.cmd.SetArgs([]string{"terminal"})
 
 	if err := search.cmd.Execute(); !errors.Is(err, wantErr) {
@@ -74,13 +74,11 @@ func TestSearchRootDoesNotLoadOrWritePersistentState(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "missing-config.json")
 	t.Setenv("BIN_CONFIG", configPath)
 
-	previousSearch := searchGitHubRepositories
 	var gotQuery string
-	searchGitHubRepositories = func(query string) ([]providers.GitHubRepository, error) {
+	stubSearch(t, func(query string) ([]providers.GitHubRepository, error) {
 		gotQuery = query
 		return []providers.GitHubRepository{{FullName: "acme/termfm", Stars: 3}}, nil
-	}
-	t.Cleanup(func() { searchGitHubRepositories = previousSearch })
+	})
 
 	var output bytes.Buffer
 	exitCode := -1
@@ -111,4 +109,11 @@ func TestSearchRootDoesNotLoadOrWritePersistentState(t *testing.T) {
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Fatalf("read-only search created log file %s (stat error %v)", logPath, err)
 	}
+}
+
+func stubSearch(t *testing.T, search func(string) ([]providers.GitHubRepository, error)) {
+	t.Helper()
+	previous := searchGitHubRepositories
+	t.Cleanup(func() { searchGitHubRepositories = previous })
+	searchGitHubRepositories = search
 }

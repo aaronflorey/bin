@@ -1,16 +1,19 @@
 package cmd
 
 import (
-	"encoding/json"
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/aaronflorey/bin/pkg/assets"
 	"github.com/aaronflorey/bin/pkg/config"
+	"github.com/aaronflorey/bin/pkg/digest"
 	"github.com/aaronflorey/bin/pkg/providers"
 	"github.com/spf13/cobra"
 )
@@ -29,32 +32,31 @@ func newExportCmd() *exportCmd {
 		SilenceErrors: true,
 		Args:          cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			format, err := normalizeExportFormat(root.format)
+			format, err := parseOutputFormat(root.format, "json", "list", "line")
 			if err != nil {
 				return err
 			}
 
-			cfg := config.Get()
-			exportedBins, normalizedBins, err := buildExportBins(cfg.Bins)
+			exportedBins, normalizedBins, err := buildExportBins(config.Get().Bins)
 			if err != nil {
 				return err
 			}
 			if len(normalizedBins) > 0 {
-				if err := config.UpsertBinaries(normalizedBins); err != nil {
+				if err := config.UpsertBinaries(normalizedBins...); err != nil {
 					return err
 				}
 			}
 
-			payload, err := buildExportPayload(format, exportedBins)
-			if err != nil {
+			var payload bytes.Buffer
+			if err := writeExportPayload(&payload, format, exportedBins); err != nil {
 				return err
 			}
 
 			if len(args) == 1 {
-				return os.WriteFile(args[0], payload, 0o644)
+				return os.WriteFile(args[0], payload.Bytes(), 0o644)
 			}
 
-			_, err = cmd.OutOrStdout().Write(payload)
+			_, err = cmd.OutOrStdout().Write(payload.Bytes())
 			return err
 		},
 	}
@@ -65,74 +67,35 @@ func newExportCmd() *exportCmd {
 	return root
 }
 
-func normalizeExportFormat(format string) (string, error) {
-	switch normalized := strings.ToLower(strings.TrimSpace(format)); normalized {
-	case "", "json", "list", "line":
-		if normalized == "" {
-			return "json", nil
-		}
-		return normalized, nil
-	default:
-		return "", fmt.Errorf("unsupported --format %q", format)
+func writeExportPayload(w io.Writer, format string, exportedBins []portableBinary) error {
+	if format == "json" {
+		return writeJSON(w, exportedBins)
 	}
+
+	urls := make([]string, 0, len(exportedBins))
+	for _, bin := range exportedBins {
+		urls = append(urls, bin.URL)
+	}
+	separator := "\n"
+	if format == "line" {
+		separator = " "
+	}
+	_, err := fmt.Fprintln(w, strings.Join(urls, separator))
+	return err
 }
 
-func buildExportPayload(format string, exportedBins []*portableBinary) ([]byte, error) {
-	if format == "list" || format == "line" {
-		urls := make([]string, 0, len(exportedBins))
-		for _, bin := range exportedBins {
-			urls = append(urls, bin.URL)
-		}
-		separator := "\n"
-		if format == "line" {
-			separator = " "
-		}
-		return []byte(strings.Join(urls, separator) + "\n"), nil
-	}
-
-	payload, err := json.MarshalIndent(exportedBins, "", "    ")
-	if err != nil {
-		return nil, err
-	}
-	return append(payload, '\n'), nil
-}
-
-// portableBinary is the shared serialization format for export and import.
-type portableBinary struct {
-	Name               string                      `json:"name"`
-	RemoteName         string                      `json:"remote_name"`
-	Version            string                      `json:"version"`
-	Hash               string                      `json:"hash"`
-	URL                string                      `json:"url"`
-	Provider           string                      `json:"provider"`
-	InstallMode        string                      `json:"install_mode,omitempty"`
-	PackageType        string                      `json:"package_type,omitempty"`
-	AppBundle          string                      `json:"app_bundle,omitempty"`
-	PackagePath        string                      `json:"package_path"`
-	SourceAsset        string                      `json:"source_asset,omitempty"`
-	SelectionIntent    *config.SelectionDescriptor `json:"selection_intent,omitempty"`
-	ReleaseTagPrefix   string                      `json:"release_tag_prefix,omitempty"`
-	DownloadIntegrity  *config.IntegrityRecord     `json:"download_integrity,omitempty"`
-	InstalledIntegrity *config.IntegrityRecord     `json:"installed_integrity,omitempty"`
-	Pinned             bool                        `json:"pinned"`
-	MinAgeDays         int                         `json:"min_age_days,omitempty"`
-}
-
-func buildExportBins(bins map[string]*config.Binary) ([]*portableBinary, []*config.Binary, error) {
-	keys := make([]string, 0, len(bins))
-	for k := range bins {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	exportedBins := make([]*portableBinary, 0, len(keys))
+// buildExportBins returns the portable form of every managed binary that is
+// still installed, plus the records whose stored URL or hash drifted from what
+// export observed. Binaries whose file is gone are left out.
+func buildExportBins(bins map[string]*config.Binary) ([]portableBinary, []*config.Binary, error) {
+	exportedBins := make([]portableBinary, 0, len(bins))
 	normalizedBins := make([]*config.Binary, 0)
-	for _, k := range keys {
-		binCfg := bins[k]
+	for _, key := range slices.Sorted(maps.Keys(bins)) {
+		binCfg := bins[key]
 		updatedBin := config.CloneBinary(binCfg)
-		ep := expandTrackedBinaryPath(binCfg.Path)
+		ep := binCfg.ExpandedPath()
 
-		hash, err := hashFile(ep)
+		hash, err := digest.File(ep)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -140,46 +103,20 @@ func buildExportBins(bins map[string]*config.Binary) ([]*portableBinary, []*conf
 			return nil, nil, err
 		}
 
-		normalizedURL, _, _, err := providers.NormalizeGitHubURL(binCfg.URL, binCfg.Provider)
-		if err != nil {
-			return nil, nil, err
-		}
-		if normalizedURL != updatedBin.URL {
-			updatedBin.URL = normalizedURL
-		}
+		updatedBin.URL = providers.NormalizeGitHubURL(binCfg.URL, binCfg.Provider)
 		if hash != updatedBin.Hash {
 			updatedBin.Hash = hash
-			if updatedBin.InstalledIntegrity != nil {
-				updatedBin.InstalledIntegrity = nil
-			}
+			updatedBin.InstalledIntegrity = nil
 		}
-		if !equalBinaryConfig(binCfg, updatedBin) {
+		if !binCfg.Equal(updatedBin) {
 			normalizedBins = append(normalizedBins, updatedBin)
 		}
 
-		selectionIntent := updatedBin.SelectionIntent
-		if selectionIntent == nil {
-			selectionIntent = assets.DeriveSelectionDescriptor(updatedBin)
+		portable := newPortableBinary(filepath.Base(ep), updatedBin)
+		if portable.SelectionIntent == nil {
+			portable.SelectionIntent = assets.DeriveSelectionDescriptor(updatedBin)
 		}
-		exportedBins = append(exportedBins, &portableBinary{
-			Name:               filepath.Base(ep),
-			RemoteName:         binCfg.RemoteName,
-			Version:            updatedBin.Version,
-			Hash:               hash,
-			URL:                normalizedURL,
-			Provider:           updatedBin.Provider,
-			InstallMode:        updatedBin.InstallMode,
-			PackageType:        updatedBin.PackageType,
-			AppBundle:          updatedBin.AppBundle,
-			PackagePath:        updatedBin.PackagePath,
-			SourceAsset:        updatedBin.SourceAsset,
-			SelectionIntent:    config.CloneSelectionDescriptor(selectionIntent),
-			ReleaseTagPrefix:   updatedBin.ReleaseTagPrefix,
-			DownloadIntegrity:  updatedBin.DownloadIntegrity,
-			InstalledIntegrity: updatedBin.InstalledIntegrity,
-			Pinned:             updatedBin.Pinned,
-			MinAgeDays:         updatedBin.MinAgeDays,
-		})
+		exportedBins = append(exportedBins, portable)
 	}
 
 	return exportedBins, normalizedBins, nil

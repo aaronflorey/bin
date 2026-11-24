@@ -2,15 +2,13 @@ package providers
 
 import (
 	"bufio"
-	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
+	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/aaronflorey/bin/pkg/assets"
 )
@@ -23,38 +21,16 @@ const (
 var sha256Pattern = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
 var bsdChecksumPattern = regexp.MustCompile(`^([[:alnum:]-]+) \((.*)\) = ([[:xdigit:]]+)$`)
 
-var checksumMetadataSuffixes = []string{
-	".sigstore.json", ".intoto.jsonl", ".sbom.json", ".spdx.json", ".cyclonedx.json",
-	".provenance.json", ".attestation.json", ".attest.json", ".sig", ".minisig", ".pem",
-	".crt", ".cer", ".asc", ".blockmap", ".proof", ".gpgsig", ".b3", ".sbom",
-}
-
-type checksumAsset struct {
-	Name string
-	URL  string
-}
-
-type checksumScope int
-
-const (
-	checksumScopeArchive checksumScope = iota
-	checksumScopeFinal
+var (
+	errUnsupportedChecksumAlgorithm = errors.New("unsupported checksum algorithm")
+	errAmbiguousChecksumBasename    = errors.New("ambiguous checksum basename")
+	errInvalidSHA256Record          = errors.New("invalid SHA-256 record for target")
 )
 
 type expectedChecksum struct {
 	Hash   string
-	Scope  checksumScope
 	Source string
 }
-
-// checksumOutcomeState records completed integrity checks only.
-type checksumOutcomeState int
-
-const (
-	checksumNotSupplied checksumOutcomeState = iota
-	checksumVerified
-	checksumFailed
-)
 
 type checksumFailureReason string
 
@@ -65,16 +41,9 @@ const (
 	checksumMismatchFailure             checksumFailureReason = "mismatch"
 )
 
-type checksumOutcome struct {
-	State  checksumOutcomeState
-	Reason checksumFailureReason
-	Err    error
-}
-
 // checksumIntegrityError preserves a failure reason across provider error
 // boundaries while retaining the underlying transport, parsing, or asset error.
 type checksumIntegrityError struct {
-	State  checksumOutcomeState
 	Reason checksumFailureReason
 	Err    error
 }
@@ -85,26 +54,35 @@ func (e *checksumIntegrityError) Error() string {
 
 func (e *checksumIntegrityError) Unwrap() error { return e.Err }
 
-// checksumBindingResult is an unverified digest bound to a specific download.
-// It is intentionally separate from checksumOutcome: an expectation is not an
-// integrity result until the bytes have been checked.
+// checksumBindingResult is an unverified digest bound to a specific download:
+// an expectation is not an integrity result until the bytes have been checked.
 type checksumBindingResult struct {
 	Expected *expectedChecksum
-	Failure  *checksumOutcome
+	Failure  error
 }
 
 type checksumManifestRequest struct {
 	Target        string
 	Candidates    []string
-	Asset         checksumAsset
+	Manifest      string
 	HashOrder     []string
 	Authoritative bool
 }
 
-var checksumHTTPClient = &http.Client{Timeout: 30 * time.Second}
+func failedBinding(reason checksumFailureReason, err error) checksumBindingResult {
+	return checksumBindingResult{Failure: &checksumIntegrityError{Reason: reason, Err: err}}
+}
 
-func checksumBindingForAsset(name string, assets []checksumAsset, headers map[string]string) checksumBindingResult {
-	for _, candidate := range rankedChecksumAssets(name, assets) {
+func checksumVerificationError(err error) error {
+	if errors.Is(err, assets.ErrChecksumMismatch) {
+		return &checksumIntegrityError{Reason: checksumMismatchFailure, Err: err}
+	}
+	return err
+}
+
+func checksumBindingForAsset(name string, candidates []*assets.Asset, headers map[string]string) checksumBindingResult {
+	candidateNames := assetNames(candidates)
+	for _, candidate := range rankedChecksumAssets(name, candidates) {
 		applicable, unsupported := checksumAssetApplicability(candidate.Name, name)
 		if unsupported {
 			return failedBinding(checksumUnsupportedAlgorithmFailure, fmt.Errorf("checksum %q: %w", candidate.Name, errUnsupportedChecksumAlgorithm))
@@ -116,25 +94,22 @@ func checksumBindingForAsset(name string, assets []checksumAsset, headers map[st
 			}
 			continue
 		}
-		request := checksumManifestRequest{Target: name, Candidates: checksumAssetNames(assets), Asset: candidate, Authoritative: applicable}
-		hasHashOrder := len(matchingChecksumHashOrderAssets(candidate.Name, assets)) > 0
-		mentionsTarget, err := manifestMentionsTarget(content, request, hasHashOrder)
+		request := checksumManifestRequest{Target: name, Candidates: candidateNames, Manifest: candidate.Name, Authoritative: applicable}
+		hashOrderAssets := matchingChecksumHashOrderAssets(candidate.Name, candidates)
+		mentionsTarget, err := manifestMentionsTarget(content, request, len(hashOrderAssets) > 0)
 		if err != nil {
 			return failedBinding(checksumParsingFailure, err)
 		}
 		if !applicable && !mentionsTarget {
 			continue
 		}
-		hashOrder, failure := checksumHashOrderForManifest(candidate, assets, headers)
+		hashOrder, failure := checksumHashOrderForManifest(candidate.Name, hashOrderAssets, headers)
 		if failure != nil {
 			return checksumBindingResult{Failure: failure}
 		}
 		request.HashOrder = hashOrder
 		binding := parseChecksumManifest(content, request)
-		if binding.Failure != nil {
-			return binding
-		}
-		if binding.Expected != nil {
+		if binding.Failure != nil || binding.Expected != nil {
 			return binding
 		}
 	}
@@ -142,25 +117,27 @@ func checksumBindingForAsset(name string, assets []checksumAsset, headers map[st
 	return checksumBindingResult{}
 }
 
-func checksumAssetNames(assets []checksumAsset) []string {
-	names := make([]string, len(assets))
-	for i, asset := range assets {
-		names[i] = asset.Name
+func assetNames(candidates []*assets.Asset) []string {
+	names := make([]string, len(candidates))
+	for i, candidate := range candidates {
+		names[i] = candidate.Name
 	}
 	return names
 }
 
-// checksumAssetApplicability identifies authoritative exact sidecars. Generic
-// manifests are only potential until their content names the selected target.
+func isExactSHA256Sidecar(checksumName, target string) bool {
+	return checksumName == target+".sha256" || checksumName == target+".sha256sum"
+}
+
+// checksumAssetApplicability identifies authoritative exact sidecars and
+// sidecars of other algorithms for the target. Generic manifests are only
+// potential until their content names the selected target.
 func checksumAssetApplicability(checksumName, target string) (applicable, unsupported bool) {
-	if checksumName == target+".sha256" || checksumName == target+".sha256sum" {
+	if isExactSHA256Sidecar(checksumName, target) {
 		return true, false
 	}
-	if strings.HasPrefix(checksumName, target+".") && isChecksumNamedAsset(strings.ToLower(checksumName)) {
+	if strings.HasPrefix(checksumName, target+".") && assets.IsChecksumFile(checksumName) {
 		return false, true
-	}
-	if hasChecksumSidecarSuffix(strings.ToLower(checksumName)) && !isNamedSHA256Manifest(strings.ToLower(checksumName)) {
-		return false, false
 	}
 	return false, false
 }
@@ -169,177 +146,87 @@ func isNamedSHA256Manifest(name string) bool {
 	return strings.Contains(name, "sha256sum") || strings.Contains(name, "checksums.sha256")
 }
 
-func hasChecksumSidecarSuffix(name string) bool {
-	for _, suffix := range []string{".sha256sum", ".sha256", ".sha512sum", ".sha512", ".sha1sum", ".sha1", ".md5sum", ".md5"} {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	return false
-}
+// otherAlgorithmChecksumName matches a name that states a hash algorithm other
+// than SHA-256 as a delimited token ("sha512sum.txt", "tool.md5").
+var otherAlgorithmChecksumName = regexp.MustCompile(`(^|[^a-z0-9])(sha1|sha224|sha384|sha512|md5)(sums?)?([^a-z0-9]|$)`)
 
-func isExactSHA256Sidecar(checksumName, target string) bool {
-	return checksumName == target+".sha256" || checksumName == target+".sha256sum"
-}
-
-func rankedChecksumAssets(name string, assets []checksumAsset) []checksumAsset {
-	type scoredAsset struct {
-		asset checksumAsset
-		score int
-	}
-	scored := []scoredAsset{}
-	for _, asset := range assets {
-		lower := strings.ToLower(asset.Name)
-		if strings.Contains(lower, "hashes_order") || isChecksumMetadataAsset(lower) || !isChecksumNamedAsset(lower) {
+// rankedChecksumAssets returns the checksum files among candidates, with the
+// exact sidecars of name first. A manifest of another hash algorithm cannot
+// bind a download, so only the sidecars of name itself, which report the
+// unsupported algorithm, keep such a file in the list.
+func rankedChecksumAssets(name string, candidates []*assets.Asset) []*assets.Asset {
+	ranked := make([]*assets.Asset, 0, len(candidates))
+	for _, candidate := range candidates {
+		lower := strings.ToLower(candidate.Name)
+		if strings.Contains(lower, "hashes_order") || assets.IsSignatureFile(lower) || !assets.IsChecksumFile(lower) {
 			continue
 		}
-		score := 1
-		if asset.Name == name+".sha256" || asset.Name == name+".sha256sum" {
-			score = 2
+		if !strings.HasPrefix(candidate.Name, name+".") && !strings.Contains(lower, "sha256") && otherAlgorithmChecksumName.MatchString(lower) {
+			continue
 		}
-		scored = append(scored, scoredAsset{asset, score})
+		ranked = append(ranked, candidate)
 	}
-	sort.SliceStable(scored, func(i, j int) bool { return scored[i].score > scored[j].score })
-	result := make([]checksumAsset, 0, len(scored))
-	for _, item := range scored {
-		result = append(result, item.asset)
-	}
-	return result
+	slices.SortStableFunc(ranked, func(a, b *assets.Asset) int {
+		return cmp.Compare(exactSidecarRank(b.Name, name), exactSidecarRank(a.Name, name))
+	})
+	return ranked
 }
 
-func isChecksumMetadataAsset(name string) bool {
-	for _, suffix := range checksumMetadataSuffixes {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
+func exactSidecarRank(checksumName, target string) int {
+	if isExactSHA256Sidecar(checksumName, target) {
+		return 1
 	}
-	return false
+	return 0
 }
 
-func isChecksumNamedAsset(name string) bool {
-	if strings.Contains(name, "checksum") || strings.Contains(name, "sha256") {
-		return true
-	}
-	for _, suffix := range []string{".sha512sum", ".sha512", ".sha1sum", ".sha1", ".md5sum", ".md5"} {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-func checksumHashOrderForManifest(manifest checksumAsset, assets []checksumAsset, headers map[string]string) ([]string, *checksumOutcome) {
-	candidates := matchingChecksumHashOrderAssets(manifest.Name, assets)
-	if len(candidates) == 0 {
+func checksumHashOrderForManifest(manifest string, hashOrderAssets []*assets.Asset, headers map[string]string) ([]string, error) {
+	if len(hashOrderAssets) == 0 {
 		return nil, nil
 	}
-	if len(candidates) > 1 {
-		return nil, checksumFailure(checksumParsingFailure, fmt.Errorf("multiple checksum order declarations for %q", manifest.Name))
+	if len(hashOrderAssets) > 1 {
+		return nil, &checksumIntegrityError{Reason: checksumParsingFailure, Err: fmt.Errorf("multiple checksum order declarations for %q", manifest)}
 	}
-	candidate := candidates[0]
+	candidate := hashOrderAssets[0]
 	content, err := fetchChecksumFile(candidate.URL, headers)
 	if err != nil {
-		return nil, checksumFailure(checksumRetrievalFailure, fmt.Errorf("checksum order %q: %w", candidate.URL, err))
+		return nil, &checksumIntegrityError{Reason: checksumRetrievalFailure, Err: fmt.Errorf("checksum order %q: %w", candidate.URL, err)}
 	}
-	order, err := parseChecksumHashOrderReader(strings.NewReader(content))
+	order, err := parseChecksumHashOrder(content)
 	if err != nil {
-		return nil, checksumFailure(checksumParsingFailure, fmt.Errorf("checksum order %q: %w", candidate.Name, err))
+		return nil, &checksumIntegrityError{Reason: checksumParsingFailure, Err: fmt.Errorf("checksum order %q: %w", candidate.Name, err)}
 	}
 	return order, nil
 }
 
-func matchingChecksumHashOrderAssets(manifest string, assets []checksumAsset) []checksumAsset {
-	var candidates []checksumAsset
-	for _, asset := range assets {
-		if checksumManifestStem(asset.Name) == checksumManifestStem(manifest)+"_hashes_order" {
-			candidates = append(candidates, asset)
-		}
-	}
-	return candidates
+func matchingChecksumHashOrderAssets(manifest string, candidates []*assets.Asset) []*assets.Asset {
+	orderName := checksumManifestStem(manifest) + "_hashes_order"
+	return slices.DeleteFunc(slices.Clone(candidates), func(candidate *assets.Asset) bool {
+		return checksumManifestStem(candidate.Name) != orderName
+	})
 }
 
 func checksumManifestStem(name string) string {
-	if index := strings.LastIndex(name, "."); index >= 0 {
-		return name[:index]
-	}
-	return name
+	return strings.TrimSuffix(name, path.Ext(name))
 }
 
 func fetchChecksumFile(url string, headers map[string]string) (string, error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return "", err
-	}
-	for key, value := range headers {
-		req.Header.Set(key, value)
-	}
-	resp, err := checksumHTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return "", fmt.Errorf("unexpected status code %d", resp.StatusCode)
-	}
-	content, err := readChecksumManifest(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	return string(content), nil
+	content, err := getBounded(newProviderHTTPClient(), url, headers, maxChecksumManifestBytes)
+	return string(content), err
 }
 
-func parseSHA256Checksum(content, fileName, checksumFileName string, hashOrder []string) *expectedChecksum {
-	binding := parseChecksumManifest(content, checksumManifestRequest{Target: fileName, Candidates: []string{fileName}, Asset: checksumAsset{Name: checksumFileName}, HashOrder: hashOrder})
-	return binding.Expected
-}
-
+// parseChecksumManifest binds request.Target to its SHA-256 in content, which
+// the caller has already size-limited.
 func parseChecksumManifest(content string, request checksumManifestRequest) checksumBindingResult {
-	return parseChecksumManifestReader(strings.NewReader(content), request)
-}
-
-func parseChecksumManifestReader(reader io.Reader, request checksumManifestRequest) checksumBindingResult {
-	content, err := readChecksumManifest(reader)
-	if err != nil {
-		return failedBinding(checksumParsingFailure, err)
-	}
-	if request.Target == "" {
-		return failedBinding(checksumParsingFailure, errors.New("checksum target is required"))
-	}
-	if request.Asset.Name == request.Target+".sha512" || request.Asset.Name == request.Target+".sha512sum" {
-		return failedBinding(checksumUnsupportedAlgorithmFailure, errUnsupportedChecksumAlgorithm)
-	}
-
-	if isExactSHA256Sidecar(request.Asset.Name, request.Target) {
-		request.Authoritative = true
-		return parseExactSHA256Sidecar(content, request)
+	if isExactSHA256Sidecar(request.Manifest, request.Target) {
+		if value := strings.TrimSpace(content); sha256Pattern.MatchString(value) {
+			return checksumBindingResult{Expected: &expectedChecksum{Hash: strings.ToLower(value), Source: request.Manifest}}
+		}
 	}
 	return parseNamedChecksumManifest(content, request)
 }
 
-var errUnsupportedChecksumAlgorithm = errors.New("unsupported checksum algorithm")
-
-func readChecksumManifest(reader io.Reader) ([]byte, error) {
-	content, err := io.ReadAll(io.LimitReader(reader, maxChecksumManifestBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(content) > maxChecksumManifestBytes {
-		return nil, fmt.Errorf("checksum manifest exceeds %d bytes", maxChecksumManifestBytes)
-	}
-	return content, nil
-}
-
-func parseExactSHA256Sidecar(content []byte, request checksumManifestRequest) checksumBindingResult {
-	value := strings.TrimSpace(string(content))
-	if sha256Pattern.MatchString(value) {
-		return checksumBindingResult{Expected: &expectedChecksum{Hash: strings.ToLower(value), Scope: checksumScopeArchive, Source: request.Asset.Name}}
-	}
-	return parseNamedChecksumManifest(content, request)
-}
-
-func parseNamedChecksumManifest(content []byte, request checksumManifestRequest) checksumBindingResult {
-	scanner := bufio.NewScanner(bytes.NewReader(content))
-	scanner.Buffer(make([]byte, 4096), maxChecksumLineBytes)
+func parseNamedChecksumManifest(content string, request checksumManifestRequest) checksumBindingResult {
+	scanner := newChecksumScanner(content)
 	var hashes []string
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -369,63 +256,73 @@ func parseNamedChecksumManifest(content []byte, request checksumManifestRequest)
 	if len(hashes) != 1 {
 		return failedBinding(checksumParsingFailure, errors.New("duplicate checksum records for target"))
 	}
-	return checksumBindingResult{Expected: &expectedChecksum{Hash: hashes[0], Scope: checksumScopeArchive, Source: request.Asset.Name}}
+	return checksumBindingResult{Expected: &expectedChecksum{Hash: hashes[0], Source: request.Manifest}}
 }
 
-func processedIntegrity(expected *expectedChecksum, downloadSHA, installedSHA string, unchanged bool) (download, installed *IntegrityRecord, finalExpected string, err error) {
-	if expected == nil {
-		return nil, nil, "", nil
-	}
-
-	if expected.Scope == checksumScopeArchive {
-		download = &IntegrityRecord{Algorithm: "sha256", Expected: expected.Hash, Observed: downloadSHA, Source: expected.Source, Scope: "download", Result: "verified"}
-		if unchanged {
-			installed = &IntegrityRecord{Algorithm: "sha256", Expected: expected.Hash, Observed: installedSHA, Source: expected.Source, Scope: "installed", Result: "verified"}
-		}
-		return download, installed, "", nil
-	}
-
-	if !strings.EqualFold(installedSHA, expected.Hash) {
-		return nil, nil, "", fmt.Errorf("sha256 mismatch: %w for installed bytes: expected %s, got %s", assets.ErrChecksumMismatch, expected.Hash, installedSHA)
-	}
-	installed = &IntegrityRecord{Algorithm: "sha256", Expected: expected.Hash, Observed: installedSHA, Source: expected.Source, Scope: "installed", Result: "verified"}
-	return nil, installed, expected.Hash, nil
-}
-
-func manifestMentionsTarget(content string, request checksumManifestRequest, hasHashOrder bool) (bool, error) {
+func newChecksumScanner(content string) *bufio.Scanner {
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	scanner.Buffer(make([]byte, 4096), maxChecksumLineBytes)
+	return scanner
+}
+
+// splitGNURecord splits "<hash>  <name>" and "<hash> *<name>" lines.
+func splitGNURecord(line string) (hash, name string, ok bool) {
+	separator := strings.Index(line, "  ")
+	if separator < 0 {
+		separator = strings.Index(line, " *")
+	}
+	if separator < 0 {
+		return "", "", false
+	}
+	return line[:separator], line[separator+2:], true
+}
+
+// checksumRecordName returns the file name a manifest line describes, or ""
+// when the line is not a recognised record.
+func checksumRecordName(line string, ordered bool) string {
+	if match := bsdChecksumPattern.FindStringSubmatch(line); match != nil {
+		return match[2]
+	}
+	if _, name, ok := splitGNURecord(line); ok {
+		return name
+	}
+	if fields := strings.Fields(line); ordered && len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
+// recordTargets reports whether a record name refers to the request target,
+// failing when the name is ambiguous among the release's files.
+func recordTargets(name string, request checksumManifestRequest) (bool, error) {
+	if ambiguousBasename(name, request) {
+		return false, errAmbiguousChecksumBasename
+	}
+	return recordCouldBind(name, request), nil
+}
+
+// manifestMentionsTarget reports whether any record of the manifest names the
+// target, before the manifest's hash order is known.
+func manifestMentionsTarget(content string, request checksumManifestRequest, ordered bool) (bool, error) {
+	scanner := newChecksumScanner(content)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if match := bsdChecksumPattern.FindStringSubmatch(line); match != nil {
-			if recordCouldBind(match[2], request) || ambiguousBasename(match[2], request) {
-				return true, nil
-			}
+		name := checksumRecordName(line, ordered)
+		if name == "" {
 			continue
 		}
-		if separator := strings.Index(line, "  "); separator >= 0 {
-			name := line[separator+2:]
-			if recordCouldBind(name, request) || ambiguousBasename(name, request) {
-				return true, nil
-			}
-			continue
-		}
-		if separator := strings.Index(line, " *"); separator >= 0 {
-			name := line[separator+2:]
-			if recordCouldBind(name, request) || ambiguousBasename(name, request) {
-				return true, nil
-			}
-			continue
-		}
-		fields := strings.Fields(line)
-		if hasHashOrder && len(fields) > 0 && (recordCouldBind(fields[0], request) || ambiguousBasename(fields[0], request)) {
+		if binds, err := recordTargets(name, request); binds || err != nil {
 			return true, nil
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return false, err
+	return false, scanner.Err()
+}
+
+func boundSHA256(hash string) (string, bool, error) {
+	if !sha256Pattern.MatchString(hash) {
+		return "", false, errInvalidSHA256Record
 	}
-	return false, nil
+	return strings.ToLower(hash), true, nil
 }
 
 func parseChecksumRecord(line string, request checksumManifestRequest) (string, bool, error) {
@@ -433,94 +330,52 @@ func parseChecksumRecord(line string, request checksumManifestRequest) (string, 
 		return parseOrderedChecksumRecord(line, request)
 	}
 	if match := bsdChecksumPattern.FindStringSubmatch(line); match != nil {
-		if ambiguousBasename(match[2], request) {
-			return "", false, errors.New("ambiguous checksum basename")
-		}
-		if !recordCouldBind(match[2], request) {
-			return "", false, nil
+		if binds, err := recordTargets(match[2], request); !binds || err != nil {
+			return "", false, err
 		}
 		if normalizeHashAlgorithm(match[1]) != "sha256" {
 			return "", false, errUnsupportedChecksumAlgorithm
 		}
-		return bindChecksumRecord(match[2], match[3], request)
+		return boundSHA256(match[3])
 	}
 	return parseGNUChecksumRecord(line, request)
 }
 
 func parseGNUChecksumRecord(line string, request checksumManifestRequest) (string, bool, error) {
-	separator := strings.Index(line, "  ")
-	if separator < 0 {
-		separator = strings.Index(line, " *")
-	}
-	if separator < 0 {
+	hash, name, ok := splitGNURecord(line)
+	if !ok {
 		if !request.Authoritative {
 			return "", false, nil
 		}
 		return "", false, errors.New("unsupported checksum record format")
 	}
-	hash, name := line[:separator], line[separator+2:]
-	if ambiguousBasename(name, request) {
-		return "", false, errors.New("ambiguous checksum basename")
+	if binds, err := recordTargets(name, request); !binds || err != nil {
+		return "", false, err
 	}
-	if !recordCouldBind(name, request) {
-		return "", false, nil
-	}
-	if !isExactSHA256Sidecar(request.Asset.Name, request.Target) && !isNamedSHA256Manifest(strings.ToLower(request.Asset.Name)) {
+	if !isExactSHA256Sidecar(request.Manifest, request.Target) && !isNamedSHA256Manifest(strings.ToLower(request.Manifest)) {
 		return "", false, errUnsupportedChecksumAlgorithm
 	}
-	if !sha256Pattern.MatchString(hash) {
-		return "", false, errors.New("invalid SHA-256 record for target")
-	}
-	return bindChecksumRecord(name, hash, request)
+	return boundSHA256(hash)
 }
 
 func parseOrderedChecksumRecord(line string, request checksumManifestRequest) (string, bool, error) {
 	fields := strings.Fields(line)
 	if len(fields) != len(request.HashOrder)+1 {
-		if len(fields) > 0 && (recordCouldBind(fields[0], request) || ambiguousBasename(fields[0], request)) {
-			return "", false, errors.New("invalid checksum record field count for target")
+		if len(fields) > 0 {
+			if binds, err := recordTargets(fields[0], request); binds || err != nil {
+				return "", false, errors.New("invalid checksum record field count for target")
+			}
 		}
 		return "", false, nil
 	}
-	sha256Index := -1
-	for index, algorithm := range request.HashOrder {
-		if normalizeHashAlgorithm(algorithm) == "sha256" {
-			sha256Index = index + 1
-			break
-		}
+	if binds, err := recordTargets(fields[0], request); !binds || err != nil {
+		return "", false, err
 	}
-	if ambiguousBasename(fields[0], request) {
-		return "", false, errors.New("ambiguous checksum basename")
-	}
-	if !recordCouldBind(fields[0], request) {
-		return "", false, nil
-	}
+	sha256Index := slices.IndexFunc(request.HashOrder, func(algorithm string) bool { return normalizeHashAlgorithm(algorithm) == "sha256" })
 	if sha256Index < 0 {
 		return "", false, errUnsupportedChecksumAlgorithm
 	}
-	if !sha256Pattern.MatchString(fields[sha256Index]) {
-		return "", false, errors.New("invalid SHA-256 record for target")
-	}
-	return bindChecksumRecord(fields[0], fields[sha256Index], request)
-}
-
-func bindChecksumRecord(recordName, hash string, request checksumManifestRequest) (string, bool, error) {
-	if recordName == request.Target {
-		if !sha256Pattern.MatchString(hash) {
-			return "", false, errors.New("invalid SHA-256 record for target")
-		}
-		return strings.ToLower(hash), true, nil
-	}
-	if ambiguousBasename(recordName, request) {
-		return "", false, errors.New("ambiguous checksum basename")
-	}
-	if !unambiguousBasename(recordName, request.Target, request.Candidates) {
-		return "", false, nil
-	}
-	if !sha256Pattern.MatchString(hash) {
-		return "", false, errors.New("invalid SHA-256 record for target")
-	}
-	return strings.ToLower(hash), true, nil
+	return boundSHA256(fields[sha256Index+1])
 }
 
 func ambiguousBasename(recordName string, request checksumManifestRequest) bool {
@@ -532,25 +387,21 @@ func recordCouldBind(recordName string, request checksumManifestRequest) bool {
 }
 
 func unambiguousBasename(recordName, target string, candidates []string) bool {
-	base := basename(recordName)
-	if base != basename(target) {
+	if basename(recordName) != basename(target) {
 		return false
-	}
-	if len(candidates) == 0 {
-		candidates = []string{target}
 	}
 	return basenameMatchCount(recordName, candidates) == 1
 }
 
 func basenameMatchCount(name string, candidates []string) int {
 	base := basename(name)
-	matches := 0
+	count := 0
 	for _, candidate := range candidates {
 		if basename(candidate) == base {
-			matches++
+			count++
 		}
 	}
-	return matches
+	return count
 }
 
 func basename(name string) string {
@@ -560,70 +411,31 @@ func basename(name string) string {
 	return name
 }
 
-func failedChecksum(reason checksumFailureReason, err error) checksumOutcome {
-	integrityErr := &checksumIntegrityError{State: checksumFailed, Reason: reason, Err: err}
-	return checksumOutcome{State: checksumFailed, Reason: reason, Err: integrityErr}
-}
-
-func failedBinding(reason checksumFailureReason, err error) checksumBindingResult {
-	return checksumBindingResult{Failure: checksumFailure(reason, err)}
-}
-
-func checksumFailure(reason checksumFailureReason, err error) *checksumOutcome {
-	outcome := failedChecksum(reason, err)
-	return &outcome
-}
-
-func verifyChecksum(expected, actual string) checksumOutcome {
-	if expected == actual {
-		return checksumOutcome{State: checksumVerified}
-	}
-	return failedChecksum(checksumMismatchFailure, errors.New("checksum mismatch"))
-}
-
-func checksumVerificationError(err error) error {
-	if errors.Is(err, assets.ErrChecksumMismatch) {
-		return failedChecksum(checksumMismatchFailure, err).Err
-	}
-	return err
-}
-
-func parseChecksumHashOrder(content string) []string {
-	order, err := parseChecksumHashOrderReader(strings.NewReader(content))
-	if err != nil {
-		return nil
-	}
-	return order
-}
-
-func parseChecksumHashOrderReader(reader io.Reader) ([]string, error) {
-	content, err := readChecksumManifest(reader)
-	if err != nil {
-		return nil, err
-	}
-	scanner := bufio.NewScanner(bytes.NewReader(content))
-	scanner.Buffer(make([]byte, 4096), maxChecksumLineBytes)
+func parseChecksumHashOrder(content string) ([]string, error) {
+	scanner := newChecksumScanner(content)
 	var order []string
-	seen := map[string]struct{}{}
 	for scanner.Scan() {
-		if value := strings.TrimSpace(scanner.Text()); value != "" {
-			algorithm := normalizeHashAlgorithm(value)
-			if _, exists := seen[algorithm]; exists {
-				return nil, fmt.Errorf("duplicate checksum algorithm %q", algorithm)
-			}
-			seen[algorithm] = struct{}{}
-			order = append(order, algorithm)
+		value := strings.TrimSpace(scanner.Text())
+		if value == "" {
+			continue
 		}
+		algorithm := normalizeHashAlgorithm(value)
+		if slices.Contains(order, algorithm) {
+			return nil, fmt.Errorf("duplicate checksum algorithm %q", algorithm)
+		}
+		order = append(order, algorithm)
 	}
 	return order, scanner.Err()
 }
 
 func normalizeHashAlgorithm(value string) string {
-	var builder strings.Builder
-	for _, ch := range value {
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
-			builder.WriteRune(ch)
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			return r
+		case r >= 'A' && r <= 'Z':
+			return r + 'a' - 'A'
 		}
-	}
-	return strings.ToLower(builder.String())
+		return -1
+	}, value)
 }

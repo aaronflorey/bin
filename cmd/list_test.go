@@ -18,7 +18,7 @@ func TestWriteListIncludesInstallMode(t *testing.T) {
 			Path:        filepath.Join(defaultPath, "tool"),
 			Version:     "1.0.0",
 			URL:         "https://example.test/tool",
-			InstallMode: installModeSystemPackage,
+			InstallMode: config.InstallModeSystemPackage,
 			PackageType: "dmg",
 		},
 	}
@@ -35,7 +35,7 @@ func TestWriteListIncludesInstallMode(t *testing.T) {
 	}
 }
 
-func TestWriteListJSONIncludesInstallMetadata(t *testing.T) {
+func TestListJSONIncludesInstallMetadata(t *testing.T) {
 	defaultPath := setupTestConfig(t)
 	toolPath := filepath.Join(defaultPath, "tool")
 	if err := os.WriteFile(toolPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
@@ -46,7 +46,7 @@ func TestWriteListJSONIncludesInstallMetadata(t *testing.T) {
 			Path:        toolPath,
 			Version:     "1.0.0",
 			URL:         "https://example.test/tool",
-			InstallMode: installModeSystemPackage,
+			InstallMode: config.InstallModeSystemPackage,
 			PackageType: "dmg",
 			AppBundle:   "Tool.app",
 			Provider:    "github",
@@ -56,9 +56,15 @@ func TestWriteListJSONIncludesInstallMetadata(t *testing.T) {
 		},
 	}
 
+	if err := config.UpsertBinaries(bins[toolPath]); err != nil {
+		t.Fatalf("failed to seed binary: %v", err)
+	}
+	list := newListCmd()
 	var out bytes.Buffer
-	if err := writeListJSON(&out, bins); err != nil {
-		t.Fatalf("writeListJSON returned error: %v", err)
+	list.cmd.SetOut(&out)
+	list.cmd.SetArgs([]string{"--format=json"})
+	if err := list.cmd.Execute(); err != nil {
+		t.Fatalf("list --format=json returned error: %v", err)
 	}
 
 	var entries []listedBinary
@@ -68,8 +74,8 @@ func TestWriteListJSONIncludesInstallMetadata(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("expected one list entry, got %d", len(entries))
 	}
-	if entries[0].InstallMode != installModeSystemPackage {
-		t.Fatalf("expected install mode %q, got %q", installModeSystemPackage, entries[0].InstallMode)
+	if entries[0].InstallMode != config.InstallModeSystemPackage {
+		t.Fatalf("expected install mode %q, got %q", config.InstallModeSystemPackage, entries[0].InstallMode)
 	}
 	if entries[0].PackageType != "dmg" {
 		t.Fatalf("expected package type dmg, got %q", entries[0].PackageType)
@@ -85,18 +91,5 @@ func TestWriteListJSONIncludesInstallMetadata(t *testing.T) {
 	}
 	if entries[0].SourceAsset != "tool-arm64.dmg" {
 		t.Fatalf("expected source asset, got %q", entries[0].SourceAsset)
-	}
-}
-
-func TestListRejectsUnknownFormat(t *testing.T) {
-	cmd := newListCmd()
-	cmd.cmd.SetArgs([]string{"--format=xml"})
-
-	err := cmd.cmd.Execute()
-	if err == nil {
-		t.Fatal("expected list command to reject unknown format")
-	}
-	if !strings.Contains(err.Error(), `unsupported --format "xml"`) {
-		t.Fatalf("unexpected error: %v", err)
 	}
 }

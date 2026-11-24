@@ -2,54 +2,25 @@ package providers
 
 import (
 	"fmt"
-	"net/url"
 	"strings"
 )
 
-// NormalizeGitHubURL canonicalizes github repository URLs to host/owner/repo.
-// It also extracts a version tag when a release URL is provided.
-func NormalizeGitHubURL(rawURL, provider string) (normalizedURL, version string, hasExplicitVersion bool, err error) {
+// NormalizeGitHubURL rewrites a source handled by the GitHub provider to
+// github.com/owner/repo. Any other source, including a docker or goinstall
+// source that happens to be hosted on github.com, is returned unchanged.
+func NormalizeGitHubURL(rawURL, provider string) string {
 	if strings.TrimSpace(rawURL) == "" {
-		return rawURL, "", false, nil
+		return rawURL
 	}
 
-	if !looksLikeGitHubURL(rawURL, provider) {
-		return rawURL, "", false, nil
-	}
-
-	parseTarget := rawURL
-	if !httpUrlPrefix.MatchString(parseTarget) {
-		parseTarget = fmt.Sprintf("https://%s", parseTarget)
-	}
-
-	u, err := url.Parse(parseTarget)
-	if err != nil {
-		return "", "", false, err
+	id, u, err := detect(rawURL, provider)
+	if err != nil || id != idGitHub {
+		return rawURL
 	}
 
 	segments := providerPathSegments(u)
 	if len(segments) < 2 {
-		return rawURL, "", false, nil
+		return rawURL
 	}
-
-	owner, repo := segments[0], segments[1]
-	normalized := fmt.Sprintf("github.com/%s/%s", owner, repo)
-
-	if version = releaseTagFromSegments(segments); version != "" {
-		return normalized, version, true, nil
-	}
-
-	return normalized, "", false, nil
-}
-
-func looksLikeGitHubURL(rawURL, provider string) bool {
-	if provider == "github" {
-		return true
-	}
-
-	candidate := strings.TrimSpace(rawURL)
-	candidate = strings.TrimPrefix(candidate, "https://")
-	candidate = strings.TrimPrefix(candidate, "http://")
-	candidate = strings.TrimPrefix(candidate, "www.")
-	return strings.HasPrefix(strings.ToLower(candidate), "github.com/")
+	return fmt.Sprintf("github.com/%s/%s", segments[0], segments[1])
 }

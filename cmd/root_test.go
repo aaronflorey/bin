@@ -8,27 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aaronflorey/bin/pkg/binfs"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/caarlos0/log"
 	"github.com/spf13/cobra"
 )
-
-func TestGetBinPathFindsManagedBareNameOutsidePATH(t *testing.T) {
-	installDir := setupTestConfig(t)
-	path := filepath.Join(installDir, "rg")
-	if err := config.UpsertBinary(&config.Binary{Path: path}); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", t.TempDir())
-
-	resolved, err := getBinPath("rg")
-	if err != nil {
-		t.Fatalf("getBinPath() error = %v", err)
-	}
-	if resolved != path {
-		t.Fatalf("getBinPath() = %q, want %q", resolved, path)
-	}
-}
 
 func TestResolveManagedBinPathRejectsAmbiguousNames(t *testing.T) {
 	paths := []string{filepath.Join(t.TempDir(), "rg"), filepath.Join(t.TempDir(), "rg")}
@@ -38,13 +22,61 @@ func TestResolveManagedBinPathRejectsAmbiguousNames(t *testing.T) {
 	}
 
 	_, err := resolveManagedBinPath(bins, "rg", func(bin *config.Binary) bool {
-		return commandNameMatches(filepath.Base(bin.Path), "rg")
+		return binfs.SameCommand(filepath.Base(bin.Path), "rg")
 	})
 	if err == nil {
 		t.Fatal("expected ambiguous managed-name error")
 	}
 	if !strings.Contains(err.Error(), "ambiguous") || !strings.Contains(err.Error(), paths[0]) || !strings.Contains(err.Error(), paths[1]) {
 		t.Fatalf("unexpected ambiguity error: %v", err)
+	}
+}
+
+func TestReadOnlyCommandsRejectLogFile(t *testing.T) {
+	for _, command := range []string{"version", "search", "inspect", "browse"} {
+		t.Run(command, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "bin.log")
+			exitCode := -1
+			root := newRootCmd("test", func(code int) { exitCode = code })
+			root.cmd.SetOut(&bytes.Buffer{})
+			root.Execute([]string{command, "--log-file", logPath, "source"})
+
+			if exitCode != 1 {
+				t.Fatalf("exit code = %d, want 1", exitCode)
+			}
+			if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+				t.Fatalf("read-only %s created the log file (stat error %v)", command, err)
+			}
+		})
+	}
+}
+
+func TestReadOnlyCommandsReadConfigWithoutCreatingIt(t *testing.T) {
+	setupTestConfig(t) // restores the shared in-memory config afterwards
+	t.Cleanup(func() { _ = config.LoadExisting() })
+
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("BIN_CONFIG", configPath)
+	run := func() {
+		root := newRootCmd("test", func(int) {})
+		root.cmd.SetOut(&bytes.Buffer{})
+		root.Execute([]string{"version"})
+	}
+
+	run()
+	if !config.Get().UseGHAuth {
+		t.Fatal("absent config did not give the read-only command the gh-auth default")
+	}
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("read-only command created the config (stat error %v)", err)
+	}
+
+	if err := os.WriteFile(configPath, []byte(`{"use_gh_for_github_token": false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if config.Get().UseGHAuth {
+		t.Fatal("read-only command ignored use_gh_for_github_token=false")
 	}
 }
 

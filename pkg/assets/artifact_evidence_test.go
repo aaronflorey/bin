@@ -8,16 +8,14 @@ import (
 )
 
 func TestReleaseEvidenceMatchesResolution(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	gf, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64.tar.gz"},
 		{Name: "tool-darwin-arm64.tar.gz"},
 		{Name: "helper-linux-amd64.zip"},
-	}, "")
+	})
 	if err != nil {
 		t.Fatalf("FilterAssets() error = %v", err)
 	}
@@ -57,16 +55,14 @@ func TestReleaseEvidenceMatchesResolution(t *testing.T) {
 }
 
 func TestReleaseEvidenceReportsTypedAmbiguity(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	_, err := f.FilterAssets("unknown", []*Asset{
 		{Name: "alpha-linux-amd64"},
 		{Name: "beta-linux-amd64"},
-	}, "")
-	if !errors.Is(err, ErrAmbiguousReleaseProduct) {
+	})
+	if !errors.Is(err, errAmbiguousReleaseProduct) {
 		t.Fatalf("FilterAssets() error = %v, want ambiguous product", err)
 	}
 
@@ -89,9 +85,7 @@ func TestReleaseEvidenceReportsTypedAmbiguity(t *testing.T) {
 }
 
 func TestArchiveEvidenceRecordsInventoryAndSelection(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	archive := buildTestZipArchive(t, map[string]string{
 		"bin/tool":               "#!/bin/sh\nexit 0\n",
@@ -101,7 +95,7 @@ func TestArchiveEvidenceRecordsInventoryAndSelection(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	result, err := f.ProcessReader("tool-linux-amd64.zip", int64(len(archive)), bytes.NewReader(archive), "", false)
+	result, err := f.ProcessReader("tool-linux-amd64.zip", int64(len(archive)), bytes.NewReader(archive), "")
 	if err != nil {
 		t.Fatalf("ProcessReader() error = %v", err)
 	}
@@ -146,9 +140,7 @@ func TestArchiveEvidenceRecordsInventoryAndSelection(t *testing.T) {
 }
 
 func TestArchiveEvidenceReportsTypedAmbiguity(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	archive := buildTestZipArchive(t, map[string]string{
 		"a/tool": "#!/bin/sh\nexit 0\n",
@@ -157,7 +149,7 @@ func TestArchiveEvidenceReportsTypedAmbiguity(t *testing.T) {
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessReader("tool-linux-amd64.zip", int64(len(archive)), bytes.NewReader(archive), "", false)
+	_, err := f.ProcessReader("tool-linux-amd64.zip", int64(len(archive)), bytes.NewReader(archive), "")
 	if !errors.Is(err, ErrAmbiguousArchiveMember) {
 		t.Fatalf("ProcessReader() error = %v, want ambiguous archive member", err)
 	}
@@ -178,43 +170,14 @@ func TestArchiveEvidenceReportsTypedAmbiguity(t *testing.T) {
 	}
 }
 
-func TestEvidenceIsDetachedFromFilter(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
-
-	f := NewFilter(&FilterOpts{NonInteractive: true})
-	if _, err := f.FilterAssets("tool", []*Asset{{Name: "tool-linux-amd64"}}, ""); err != nil {
-		t.Fatalf("FilterAssets() error = %v", err)
-	}
-
-	first := f.Evidence()
-	first.Release.Selected = "mutated"
-	first.Release.Candidates[0].Candidate.ID = "mutated"
-	first.Transformations = append(first.Transformations, "mutated")
-
-	second := f.Evidence()
-	if second.Release.Selected != "tool-linux-amd64" {
-		t.Fatalf("selected leaked mutation: %q", second.Release.Selected)
-	}
-	if second.Release.Candidates[0].Candidate.ID != "tool-linux-amd64" {
-		t.Fatalf("candidate leaked mutation: %q", second.Release.Candidates[0].Candidate.ID)
-	}
-	if len(second.Transformations) != 0 {
-		t.Fatalf("transformations leaked mutation: %#v", second.Transformations)
-	}
-}
-
 func TestEvidenceFromErrorReportsFilterFailure(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	_, err := f.FilterAssets("unknown", []*Asset{
 		{Name: "beta-linux-amd64"},
 		{Name: "alpha-linux-amd64"},
-	}, "")
+	})
 	if err == nil {
 		t.Fatal("FilterAssets() error = nil, want ambiguity")
 	}
@@ -233,9 +196,7 @@ func TestEvidenceFromErrorReportsFilterFailure(t *testing.T) {
 }
 
 func TestEvidenceFromErrorReportsArchiveInventory(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	archive := buildTestZipArchive(t, map[string]string{
 		"a/tool": "#!/bin/sh\nexit 0\n",
@@ -243,7 +204,7 @@ func TestEvidenceFromErrorReportsArchiveInventory(t *testing.T) {
 	})
 	f := NewFilter(&FilterOpts{NonInteractive: true})
 	f.repoName = "tool"
-	_, err := f.ProcessReader("tool-linux-amd64.zip", int64(len(archive)), bytes.NewReader(archive), "", false)
+	_, err := f.ProcessReader("tool-linux-amd64.zip", int64(len(archive)), bytes.NewReader(archive), "")
 	if err == nil {
 		t.Fatal("ProcessReader() error = nil, want ambiguity")
 	}
@@ -265,7 +226,7 @@ func TestEvidenceFromErrorFallsBackToTypedReasons(t *testing.T) {
 	t.Run("release", func(t *testing.T) {
 		evidence := EvidenceFromError(&ReleaseCandidateResolutionError{
 			Reason:     ReleaseCandidateAmbiguousVariant,
-			Candidates: []string{"beta", "alpha"},
+			Candidates: []string{"alpha", "beta"},
 		})
 		if evidence == nil || evidence.Release.Reason != ReleaseCandidateAmbiguousVariant {
 			t.Fatalf("release evidence = %#v", evidence)

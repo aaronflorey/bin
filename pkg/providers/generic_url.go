@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/aaronflorey/bin/pkg/assets"
+	"github.com/aaronflorey/bin/pkg/binfs"
 	"github.com/hashicorp/go-version"
 )
 
@@ -18,8 +19,11 @@ const genericFallbackFilename = "downloaded-binary"
 var semverFilenameRegexp = regexp.MustCompile(`(?i)v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?`)
 
 type genericURL struct {
-	url    *url.URL
-	client *http.Client
+	url *url.URL
+	// client serves metadata probes; downloadClient serves the artifact body,
+	// which can take longer than a metadata request is allowed to.
+	client         *http.Client
+	downloadClient *http.Client
 }
 
 type metadataResult struct {
@@ -28,29 +32,26 @@ type metadataResult struct {
 	contentDisposition string
 }
 
-func newGenericURL(u *url.URL) (Provider, error) {
+func newGenericURL(u *url.URL) *genericURL {
 	return &genericURL{
-		url:    u,
-		client: newProviderHTTPClient(),
-	}, nil
+		url:            u,
+		client:         newProviderHTTPClient(),
+		downloadClient: assets.DownloadClient,
+	}
 }
 
 func (g *genericURL) Fetch(opts *FetchOpts) (*File, error) {
-	if opts == nil {
-		opts = &FetchOpts{}
-	}
-
 	req, err := http.NewRequest(http.MethodGet, g.url.String(), nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := g.client.Do(req)
+	resp, err := g.downloadClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode < http.StatusOK || resp.StatusCode > http.StatusMultipleChoices-1 {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("downloading %s failed with status %d", g.url.String(), resp.StatusCode)
 	}
 
@@ -59,7 +60,7 @@ func (g *genericURL) Fetch(opts *FetchOpts) (*File, error) {
 		finalURL = resp.Request.URL.String()
 	}
 	filename := resolvedFilename(resp.Header.Get("Content-Disposition"), finalURL, g.url.String())
-	if err := assets.ValidatePortableName(filename); err != nil {
+	if err := binfs.ValidatePortableName(filename); err != nil {
 		return nil, fmt.Errorf("invalid provider filename %q: %w", filename, err)
 	}
 	version := opts.Version
@@ -70,31 +71,16 @@ func (g *genericURL) Fetch(opts *FetchOpts) (*File, error) {
 		return nil, fmt.Errorf("unable to infer version from filename %q", filename)
 	}
 	name := assets.SanitizeName(filename, version)
-	if name == "" {
-		name = filename
-	}
-	if err := assets.ValidatePortableName(name); err != nil {
+	if err := binfs.ValidatePortableName(name); err != nil {
 		return nil, fmt.Errorf("invalid provider filename %q: %w", name, err)
 	}
 
-	f := assets.NewFilter(&assets.FilterOpts{
-		SkipScoring:              opts.All,
-		SkipPathCheck:            opts.SkipPatchCheck,
-		PackageName:              opts.PackageName,
-		PackagePath:              opts.PackagePath,
-		SystemPackage:            opts.SystemPackage,
-		PackageType:              opts.PackageType,
-		NonInteractive:           opts.NonInteractive,
-		SelectionIntent:          opts.SelectionIntent,
-		BundledCompletionShell:   opts.BundledCompletionShell,
-		BundledCompletionCommand: opts.BundledCompletionCommand,
-	})
-	autoSelect := f.ParseAutoSelection(opts.AutoSelect)
-	if _, err := f.FilterAssets(name, []*assets.Asset{{Name: filename}}, autoSelect); err != nil {
+	f := assets.NewFilter(opts.FilterOpts())
+	if _, err := f.FilterAssets(name, []*assets.Asset{{Name: filename}}); err != nil {
 		return nil, err
 	}
 
-	outFile, err := f.ProcessReader(name, resp.ContentLength, resp.Body, "", false)
+	outFile, err := f.ProcessReader(name, resp.ContentLength, resp.Body, "")
 	if err != nil {
 		return nil, err
 	}
@@ -104,9 +90,7 @@ func (g *genericURL) Fetch(opts *FetchOpts) (*File, error) {
 		Name:                  outFile.Name,
 		SourceAsset:           filename,
 		Version:               version,
-		Length:                resp.ContentLength,
 		PackagePath:           outFile.PackagePath,
-		ProcessingUnchanged:   outFile.UnchangedBytes,
 		SelectionIntent:       f.SelectionIntent(),
 		Evidence:              f.Evidence(),
 		BundledCompletion:     outFile.BundledCompletion,
@@ -137,12 +121,8 @@ func (g *genericURL) GetLatestVersion() (*ReleaseInfo, error) {
 	}, nil
 }
 
-func (g *genericURL) Cleanup(_ *CleanupOpts) error {
-	return nil
-}
-
 func (g *genericURL) GetID() string {
-	return "generic"
+	return idGeneric
 }
 
 func (g *genericURL) probeMetadata() (*metadataResult, error) {
@@ -200,11 +180,6 @@ func extractVersionFromFilename(name string) string {
 
 	var highest *version.Version
 	for _, raw := range matches {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-
 		sv, err := version.NewVersion(raw)
 		if err != nil {
 			continue
@@ -232,28 +207,7 @@ func filenameFromContentDisposition(headerValue string) string {
 		return ""
 	}
 
-	if filename, ok := params["filename"]; ok {
-		filename = strings.TrimSpace(filename)
-		if filename != "" {
-			return filename
-		}
-	}
-
-	if filename, ok := params["filename*"]; ok {
-		if i := strings.Index(filename, "''"); i >= 0 {
-			filename = filename[i+2:]
-		}
-		filename, err = url.QueryUnescape(filename)
-		if err != nil {
-			return ""
-		}
-		filename = strings.TrimSpace(filename)
-		if filename != "" {
-			return filename
-		}
-	}
-
-	return ""
+	return strings.TrimSpace(params["filename"])
 }
 
 func filenameFromURL(raw string) string {

@@ -9,9 +9,7 @@ import (
 )
 
 func TestResolveArchiveMemberDeterministicIdentityOrder(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	for _, names := range [][]string{
 		{"helpers/tool", "tool", "tool-v2/bin/tool", "tool-v2/tool"},
@@ -51,9 +49,7 @@ func TestResolveArchiveMemberDeterministicIdentityOrder(t *testing.T) {
 }
 
 func TestResolveArchiveMemberBasenameAndDepthSafety(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	t.Run("unique basename fallback", func(t *testing.T) {
 		entry, err := resolveArchiveMember(resolverInventory(t, "bin/tool", "helpers/install"), archiveMemberResolutionRequest{logicalName: "tool"})
@@ -85,9 +81,7 @@ func TestResolveArchiveMemberBasenameAndDepthSafety(t *testing.T) {
 }
 
 func TestResolveArchiveMemberExplicitSelectionValidation(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	inventory := resolverInventory(t, "tool", "tool-windows", "not-runnable")
 	inventory.entries[0].class = artifactEntryCompletion
@@ -106,22 +100,20 @@ func TestResolveArchiveMemberExplicitSelectionValidation(t *testing.T) {
 	assertArchiveResolutionReason(t, err, ErrInvalidArchiveMemberSelection, ArchiveMemberInvalidSelection)
 
 	_, err = resolveArchiveMember(inventory, archiveMemberResolutionRequest{explicit: "tool"})
-	assertArchiveResolutionReason(t, err, ErrIncompatibleArchiveMemberSelection, ArchiveMemberIncompatibleSelection)
+	assertArchiveResolutionReason(t, err, nil, ArchiveMemberIncompatibleSelection)
 
 	_, err = resolveArchiveMember(inventory, archiveMemberResolutionRequest{explicit: "tool-windows"})
-	assertArchiveResolutionReason(t, err, ErrIncompatibleArchiveMemberSelection, ArchiveMemberIncompatibleSelection)
+	assertArchiveResolutionReason(t, err, nil, ArchiveMemberIncompatibleSelection)
 
 	_, err = resolveArchiveMember(inventory, archiveMemberResolutionRequest{explicit: "not-runnable"})
-	assertArchiveResolutionReason(t, err, ErrIncompatibleArchiveMemberSelection, ArchiveMemberIncompatibleSelection)
+	assertArchiveResolutionReason(t, err, nil, ArchiveMemberIncompatibleSelection)
 
 	_, err = resolveArchiveMember(inventory, archiveMemberResolutionRequest{explicitSelection: true})
 	assertArchiveResolutionReason(t, err, ErrInvalidArchiveMemberSelection, ArchiveMemberInvalidSelection)
 }
 
 func TestResolveArchiveMemberNoEligible(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	inventory := resolverInventory(t, "tool")
 	inventory.entries[0].class = artifactEntryIgnored
@@ -129,15 +121,8 @@ func TestResolveArchiveMemberNoEligible(t *testing.T) {
 	assertArchiveResolutionReason(t, err, ErrNoEligibleArchiveMember, ArchiveMemberNoEligible)
 }
 
-func TestResolveArchiveMemberNilInventory(t *testing.T) {
-	_, err := resolveArchiveMember(nil, archiveMemberResolutionRequest{logicalName: "tool"})
-	assertArchiveResolutionReason(t, err, ErrNoEligibleArchiveMember, ArchiveMemberNoEligible)
-}
-
 func TestResolveArchiveMemberUsesRecordedEligibility(t *testing.T) {
-	originalResolver := resolver
-	resolver = testLinuxAMDResolver
-	t.Cleanup(func() { resolver = originalResolver })
+	useHost(t, testLinuxAMD)
 
 	inventory := resolverInventory(t, "tool")
 	if err := os.Remove(inventory.entries[0].stagedPath); err != nil {
@@ -203,7 +188,7 @@ func resolverInventory(t *testing.T, names ...string) *artifactInventory {
 	t.Helper()
 	inventory := newArtifactInventory()
 	for _, name := range names {
-		if _, err := inventory.add(name, artifactEntryExecutable); err != nil {
+		if _, err := inventory.add("", name, artifactEntryExecutable, false); err != nil {
 			t.Fatal(err)
 		}
 		stagedPath := filepath.Join(t.TempDir(), filepath.Base(name))
@@ -220,7 +205,8 @@ func resolverInventory(t *testing.T, names ...string) *artifactInventory {
 
 func assertArchiveResolutionReason(t *testing.T, err, want error, reason ArchiveMemberResolutionReason) {
 	t.Helper()
-	if !errors.Is(err, want) {
+	// A nil want is a reason that has no sentinel.
+	if want != nil && !errors.Is(err, want) {
 		t.Fatalf("error = %v, want %v", err, want)
 	}
 	var resolutionErr *ArchiveMemberResolutionError

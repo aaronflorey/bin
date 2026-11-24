@@ -19,7 +19,7 @@ func setupUnresolvedDirectBinary(t *testing.T) string {
 	state := map[string]any{
 		"default_path": installDir,
 		"bins": map[string]*config.Binary{path: {
-			Path: path, RemoteName: "tool", Version: "1.0.0", URL: "https://example.test/tool", Provider: "test", InstallMode: installModeBinary,
+			Path: path, RemoteName: "tool", Version: "1.0.0", URL: "https://example.test/tool", Provider: "test", InstallMode: config.InstallModeBinary,
 		}},
 		"unresolved_transactions": map[string]any{path: map[string]any{
 			"id":       "transaction-owner",
@@ -33,7 +33,7 @@ func setupUnresolvedDirectBinary(t *testing.T) string {
 	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := config.CheckAndLoad(); err != nil {
+	if err := config.CheckAndLoad(nil); err != nil {
 		t.Fatal(err)
 	}
 	// A failing hook makes it observable that lifecycle validation runs first.
@@ -62,13 +62,13 @@ func TestUnresolvedDirectTransactionBlocksLifecycleBeforeHooksOrMutation(t *test
 
 	t.Run("different URL at unresolved destination", func(t *testing.T) {
 		path := setupUnresolvedDirectBinary(t)
-		previousFactory := installProviderFactory
+		previousFactory := newProvider
 		called := false
-		installProviderFactory = func(string, string) (providers.Provider, error) {
+		newProvider = func(string, string) (providers.Provider, error) {
 			called = true
 			return nil, errors.New("provider must not run")
 		}
-		t.Cleanup(func() { installProviderFactory = previousFactory })
+		t.Cleanup(func() { newProvider = previousFactory })
 		command := newInstallCmd().cmd
 		command.SetArgs([]string{"https://example.test/other", path})
 		if err := command.Execute(); !errors.Is(err, config.ErrBinaryRecoveryRequired) {
@@ -119,8 +119,8 @@ func TestUnresolvedDirectTransactionDoesNotBlockSystemPackageRemoval(t *testing.
 	installDir := setupTestConfig(t)
 	directPath := filepath.Join(installDir, "direct")
 	systemPath := filepath.Join(installDir, "system")
-	config.Get().Bins[directPath] = &config.Binary{Path: directPath, InstallMode: installModeBinary}
-	config.Get().Bins[systemPath] = &config.Binary{Path: systemPath, InstallMode: installModeSystemPackage, PackageType: "flatpak"}
+	config.Get().Bins[directPath] = &config.Binary{Path: directPath, InstallMode: config.InstallModeBinary}
+	config.Get().Bins[systemPath] = &config.Binary{Path: systemPath, InstallMode: config.InstallModeSystemPackage, PackageType: "flatpak"}
 	config.Get().UnresolvedTransactions[directPath] = &config.UnresolvedBinaryTransaction{ID: "owner", Intended: &config.Binary{Path: directPath}}
 
 	if err := ensureDirectBinariesResolved(map[string]*config.Binary{systemPath: config.Get().Bins[systemPath]}); err != nil {

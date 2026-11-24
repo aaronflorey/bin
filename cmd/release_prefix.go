@@ -3,21 +3,19 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/aaronflorey/bin/pkg/assets"
-	"github.com/aaronflorey/bin/pkg/options"
-	"github.com/aaronflorey/bin/pkg/prompt"
+	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
 )
 
 const releaseHistoryPrefixLimit = 10
 
 type releasePrefixOption struct {
-	Prefix       string
-	LatestTag    string
-	MatchedAsset string
-	Assets       []string
+	Prefix    string
+	LatestTag string
 }
 
 func (o releasePrefixOption) String() string {
@@ -27,20 +25,38 @@ func (o releasePrefixOption) String() string {
 	return fmt.Sprintf("%s (%s)", o.Prefix, o.LatestTag)
 }
 
-func releaseFetchPrefix(prefix string) string {
-	if prefix == "" {
-		return providers.BareReleaseTagPrefix
-	}
-	return prefix
+// fetchPrefix is the prefix a fetch request carries to stay in this lane.
+func (o releasePrefixOption) fetchPrefix() string {
+	return providers.ReleaseLanePrefix(o.Prefix)
 }
 
-func discoverInstallableReleasePrefixes(newProvider providerFactory, url, forcedProvider string, fetchOpts providers.FetchOpts) ([]releasePrefixOption, error) {
+// laneFetchPrefix is the fetch prefix of the release lane a tag belongs to.
+func laneFetchPrefix(tag string) string {
+	return providers.ReleaseLanePrefix(providers.ReleaseTagPrefix(tag))
+}
+
+// storedLane is the release lane a managed binary tracks, as a tag prefix.
+func storedLane(b *config.Binary) string {
+	return providers.EffectiveReleaseTagPrefix(b.Version, b.ReleaseTagPrefix)
+}
+
+// releaseHistory lists a provider's recent releases. It is where release lists
+// enter cmd, so callers can rely on every entry being present.
+func releaseHistory(p providers.Provider, limit int) ([]*providers.ReleaseInfo, error) {
+	releases, err := providers.GetReleaseHistory(p, limit)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(slices.Clone(releases), func(r *providers.ReleaseInfo) bool { return r == nil }), nil
+}
+
+func discoverInstallableReleasePrefixes(url, forcedProvider string, fetchOpts providers.FetchOpts) ([]releasePrefixOption, error) {
 	p, err := newProvider(url, forcedProvider)
 	if err != nil {
 		return nil, err
 	}
 
-	history, err := providers.GetReleaseHistory(p, releaseHistoryPrefixLimit)
+	history, err := releaseHistory(p, releaseHistoryPrefixLimit)
 	if err != nil {
 		if errors.Is(err, providers.ErrReleaseHistoryUnsupported) {
 			return nil, nil
@@ -51,98 +67,51 @@ func discoverInstallableReleasePrefixes(newProvider providerFactory, url, forced
 	options := make([]releasePrefixOption, 0)
 	seen := map[string]struct{}{}
 	for _, release := range history {
-		if release == nil || len(release.Assets) == 0 {
-			continue
-		}
 		prefix := providers.ReleaseTagPrefix(release.Version)
 		if _, ok := seen[prefix]; ok {
 			continue
 		}
-		matchedAsset, ok := compatibleReleaseAsset(release, fetchOpts)
-		if !ok {
+		if len(compatibleReleaseAssets(release, fetchOpts)) == 0 {
 			continue
 		}
 		seen[prefix] = struct{}{}
-		options = append(options, releasePrefixOption{
-			Prefix:       prefix,
-			LatestTag:    release.Version,
-			MatchedAsset: matchedAsset,
-			Assets:       append([]string(nil), release.Assets...),
-		})
+		options = append(options, releasePrefixOption{Prefix: prefix, LatestTag: release.Version})
 	}
 
 	return options, nil
 }
 
-func compatibleReleaseAsset(release *providers.ReleaseInfo, fetchOpts providers.FetchOpts) (string, bool) {
-	compatible := compatibleReleaseAssets(release, fetchOpts)
-	if len(compatible) == 0 {
-		return "", false
-	}
-	return compatible[0], true
-}
-
 func compatibleReleaseAssets(release *providers.ReleaseInfo, fetchOpts providers.FetchOpts) []string {
-	if release == nil || len(release.Assets) == 0 {
-		return nil
-	}
 	candidates := make([]*assets.Asset, 0, len(release.Assets))
 	for _, name := range release.Assets {
-		if strings.TrimSpace(name) == "" {
-			continue
-		}
-		candidates = append(candidates, &assets.Asset{Name: name, URL: "https://example.invalid/" + name})
+		candidates = append(candidates, &assets.Asset{Name: name})
 	}
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	f := assets.NewFilter(&assets.FilterOpts{
-		SkipScoring:   fetchOpts.All,
-		PackagePath:   fetchOpts.PackagePath,
-		SkipPathCheck: fetchOpts.SkipPatchCheck,
-		PackageName:   fetchOpts.PackageName,
-		SystemPackage: fetchOpts.SystemPackage,
-		PackageType:   fetchOpts.PackageType,
-	})
-	autoSelect := f.ParseAutoSelection(fetchOpts.AutoSelect)
-	compatible := f.CompatibleAssets(candidates, autoSelect)
-	if len(compatible) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(compatible))
-	for _, asset := range compatible {
-		names = append(names, asset.Name)
-	}
-	return names
+	return assets.NewFilter(fetchOpts.FilterOpts()).CompatibleAssets(candidates)
 }
 
-func selectReleaseTagPrefixesInteractively(releaseOptions []releasePrefixOption, nonInteractive bool) ([]string, error) {
-	if len(releaseOptions) == 0 {
-		return nil, nil
+// selectReleasePrefix returns the fetch prefix of the release lane to install.
+// Several lanes need an interactive choice; without one the caller must name a
+// release URL.
+func selectReleasePrefix(options []releasePrefixOption, nonInteractive bool) (string, error) {
+	if len(options) == 1 {
+		return options[0].fetchPrefix(), nil
 	}
-	if len(releaseOptions) == 1 {
-		return []string{releaseFetchPrefix(releaseOptions[0].Prefix)}, nil
-	}
-	if nonInteractive || !prompt.IsInteractive() {
-		lanes := make([]string, 0, len(releaseOptions))
-		for _, option := range releaseOptions {
+	if nonInteractive || !isPromptInteractive() {
+		lanes := make([]string, 0, len(options))
+		for _, option := range options {
 			lanes = append(lanes, option.LatestTag)
 		}
-		return nil, fmt.Errorf("multiple release lanes found: %s (use an explicit release URL)", strings.Join(lanes, ", "))
+		return "", fmt.Errorf("multiple release lanes found: %s (use an explicit release URL)", strings.Join(lanes, ", "))
 	}
 
-	opts := make([]fmt.Stringer, 0, len(releaseOptions))
-	for _, option := range releaseOptions {
-		opts = append(opts, option)
+	labels := make([]string, 0, len(options))
+	for _, option := range options {
+		labels = append(labels, option.String())
 	}
 
-	selected, err := options.Select(
-		"Select a release lane to install:",
-		opts,
-	)
+	selected, err := selectPrompt("Select a release lane to install:", labels)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	return []string{releaseFetchPrefix(selected.(releasePrefixOption).Prefix)}, nil
+	return options[selected].fetchPrefix(), nil
 }

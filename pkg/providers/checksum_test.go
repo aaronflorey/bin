@@ -17,9 +17,6 @@ func TestParseSHA256ChecksumMatchesFileName(t *testing.T) {
 	if expected == nil || expected.Hash != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
 		t.Fatalf("unexpected hash: %#v", expected)
 	}
-	if expected.Scope != checksumScopeArchive {
-		t.Fatalf("unexpected scope: %v", expected.Scope)
-	}
 }
 
 func TestParseSHA256ChecksumSingleHashFallback(t *testing.T) {
@@ -27,9 +24,6 @@ func TestParseSHA256ChecksumSingleHashFallback(t *testing.T) {
 	expected := parseSHA256Checksum(content, "tool", "tool.sha256sum", nil)
 	if expected == nil || expected.Hash != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 		t.Fatalf("unexpected hash: %#v", expected)
-	}
-	if expected.Scope != checksumScopeArchive {
-		t.Fatalf("unexpected scope: %v", expected.Scope)
 	}
 }
 
@@ -39,9 +33,6 @@ func TestParseSHA256ChecksumUsesHashOrder(t *testing.T) {
 	expected := parseSHA256Checksum(content, "tool", "checksums.txt", hashOrder)
 	if expected == nil || expected.Hash != "2222222222222222222222222222222222222222222222222222222222222222" {
 		t.Fatalf("unexpected hash: %#v", expected)
-	}
-	if expected.Scope != checksumScopeArchive {
-		t.Fatalf("unexpected scope: %v", expected.Scope)
 	}
 }
 
@@ -71,14 +62,14 @@ func TestParseSHA256ChecksumDoesNotTreatStemMatchAsFinalBinaryHash(t *testing.T)
 }
 
 func TestRankedChecksumAssets(t *testing.T) {
-	assets := []checksumAsset{
+	candidates := []*assets.Asset{
 		{Name: "checksums.txt", URL: "https://example.com/checksums.txt"},
 		{Name: "tool.sha256", URL: "https://example.com/tool.sha256"},
 		{Name: "tool.sha256sum", URL: "https://example.com/tool.sha256sum"},
 		{Name: "checksums_hashes_order", URL: "https://example.com/checksums_hashes_order"},
 	}
 
-	ranked := rankedChecksumAssets("tool", assets)
+	ranked := rankedChecksumAssets("tool", candidates)
 	if len(ranked) != 3 {
 		t.Fatalf("unexpected ranked asset count: %d", len(ranked))
 	}
@@ -88,13 +79,13 @@ func TestRankedChecksumAssets(t *testing.T) {
 }
 
 func TestRankedChecksumAssetsSkipsMetadataSidecars(t *testing.T) {
-	assets := []checksumAsset{
+	candidates := []*assets.Asset{
 		{Name: "trivy_0.70.0_checksums.txt.sigstore.json", URL: "https://example.com/checksums.sigstore.json"},
 		{Name: "trivy_0.70.0_checksums.txt", URL: "https://example.com/checksums.txt"},
 		{Name: "trivy_0.70.0_Linux-64bit.rpm", URL: "https://example.com/trivy.rpm"},
 	}
 
-	ranked := rankedChecksumAssets("trivy_0.70.0_Linux-64bit.tar.gz", assets)
+	ranked := rankedChecksumAssets("trivy_0.70.0_Linux-64bit.tar.gz", candidates)
 	if len(ranked) != 1 {
 		t.Fatalf("unexpected ranked asset count: %d", len(ranked))
 	}
@@ -104,12 +95,12 @@ func TestRankedChecksumAssetsSkipsMetadataSidecars(t *testing.T) {
 }
 
 func TestRankedChecksumAssetsDoesNotAssociateArchiveStem(t *testing.T) {
-	assets := []checksumAsset{
+	candidates := []*assets.Asset{
 		{Name: "other.sha256sum", URL: "https://example.com/other.sha256sum"},
 		{Name: "zellij-x86_64-unknown-linux-musl.sha256sum", URL: "https://example.com/zellij.sha256sum"},
 	}
 
-	ranked := rankedChecksumAssets("zellij-x86_64-unknown-linux-musl.tar.gz", assets)
+	ranked := rankedChecksumAssets("zellij-x86_64-unknown-linux-musl.tar.gz", candidates)
 	if len(ranked) != 2 {
 		t.Fatalf("unexpected ranked asset count: %d", len(ranked))
 	}
@@ -120,8 +111,8 @@ func TestRankedChecksumAssetsDoesNotAssociateArchiveStem(t *testing.T) {
 
 func TestParseChecksumHashOrder(t *testing.T) {
 	content := "CRC32\nSHA1\nSHA-256\n"
-	order := parseChecksumHashOrder(content)
-	if len(order) != 3 {
+	order, err := parseChecksumHashOrder(content)
+	if err != nil || len(order) != 3 {
 		t.Fatalf("unexpected order length: %d", len(order))
 	}
 	if order[2] != "sha256" {
@@ -130,7 +121,7 @@ func TestParseChecksumHashOrder(t *testing.T) {
 }
 
 func TestParseChecksumHashOrderRejectsDuplicateAlgorithms(t *testing.T) {
-	if _, err := parseChecksumHashOrderReader(strings.NewReader("SHA256\nsha-256\n")); err == nil {
+	if _, err := parseChecksumHashOrder("SHA256\nsha-256\n"); err == nil {
 		t.Fatal("expected duplicate algorithm error")
 	}
 }
@@ -141,7 +132,7 @@ func TestParseChecksumManifestSupportsGNUAndBSDExactPaths(t *testing.T) {
 		{"checksums.sha256", hash + "  dist/Tool.tar.gz\n"},
 		{"checksums.txt", "SHA256 (dist/Tool.tar.gz) = " + hash + "\n"},
 	} {
-		outcome := parseChecksumManifest(test.content, checksumManifestRequest{Target: "dist/Tool.tar.gz", Asset: checksumAsset{Name: test.name}})
+		outcome := parseManifestWithTargetCandidate(test.content, checksumManifestRequest{Target: "dist/Tool.tar.gz", Manifest: test.name})
 		if outcome.Expected == nil || outcome.Expected.Hash != hash {
 			t.Fatalf("unexpected outcome: %#v", outcome)
 		}
@@ -151,7 +142,7 @@ func TestParseChecksumManifestSupportsGNUAndBSDExactPaths(t *testing.T) {
 func TestParseChecksumManifestDoesNotFoldPathOrFilenameCase(t *testing.T) {
 	hash := strings.Repeat("a", 64)
 	for _, target := range []string{"dist/tool.tar.gz"} {
-		outcome := parseChecksumManifest(hash+"  dist/Tool.tar.gz\n", checksumManifestRequest{Target: target, Asset: checksumAsset{Name: "checksums.sha256"}})
+		outcome := parseManifestWithTargetCandidate(hash+"  dist/Tool.tar.gz\n", checksumManifestRequest{Target: target, Manifest: "checksums.sha256"})
 		if outcome.Expected != nil || outcome.Failure != nil {
 			t.Fatalf("unexpected outcome for %q: %#v", target, outcome)
 		}
@@ -160,8 +151,8 @@ func TestParseChecksumManifestDoesNotFoldPathOrFilenameCase(t *testing.T) {
 
 func TestParseChecksumManifestSupportsDeclaredHashOrder(t *testing.T) {
 	hash := strings.Repeat("b", 64)
-	outcome := parseChecksumManifest("tool deadbeef "+hash+"\n", checksumManifestRequest{
-		Target: "tool", Asset: checksumAsset{Name: "checksums.txt"}, HashOrder: []string{"crc32", "sha256"},
+	outcome := parseManifestWithTargetCandidate("tool deadbeef "+hash+"\n", checksumManifestRequest{
+		Target: "tool", Manifest: "checksums.txt", HashOrder: []string{"crc32", "sha256"},
 	})
 	if outcome.Expected == nil || outcome.Expected.Hash != hash {
 		t.Fatalf("unexpected outcome: %#v", outcome)
@@ -171,9 +162,9 @@ func TestParseChecksumManifestSupportsDeclaredHashOrder(t *testing.T) {
 func TestParseChecksumManifestBareDigestRequiresExactSidecar(t *testing.T) {
 	hash := strings.Repeat("c", 64)
 	for _, checksumName := range []string{"other.sha256", "tool.sha256", "tool.tar.gz.sha256"} {
-		outcome := parseChecksumManifest(hash, checksumManifestRequest{Target: "tool.tar.gz", Asset: checksumAsset{Name: checksumName}})
+		outcome := parseManifestWithTargetCandidate(hash, checksumManifestRequest{Target: "tool.tar.gz", Manifest: checksumName})
 		want := checksumName == "tool.tar.gz.sha256"
-		if (outcome.Expected != nil) != want || (outcome.Expected != nil && outcome.Expected.Scope != checksumScopeArchive) {
+		if (outcome.Expected != nil) != want {
 			t.Fatalf("unexpected outcome for %q: %#v", checksumName, outcome)
 		}
 	}
@@ -181,8 +172,8 @@ func TestParseChecksumManifestBareDigestRequiresExactSidecar(t *testing.T) {
 
 func TestParseChecksumManifestExactSidecarAcceptsGNUTargetRecord(t *testing.T) {
 	hash := strings.Repeat("c", 64)
-	outcome := parseChecksumManifest(hash+"  tool.tar.gz\n", checksumManifestRequest{
-		Target: "tool.tar.gz", Asset: checksumAsset{Name: "tool.tar.gz.sha256"},
+	outcome := parseManifestWithTargetCandidate(hash+"  tool.tar.gz\n", checksumManifestRequest{
+		Target: "tool.tar.gz", Manifest: "tool.tar.gz.sha256", Authoritative: true,
 	})
 	if outcome.Failure != nil || outcome.Expected == nil || outcome.Expected.Hash != hash {
 		t.Fatalf("unexpected binding: %#v", outcome)
@@ -191,8 +182,8 @@ func TestParseChecksumManifestExactSidecarAcceptsGNUTargetRecord(t *testing.T) {
 
 func TestParseChecksumManifestRequiresExplicitGNUAlgorithm(t *testing.T) {
 	hash := strings.Repeat("c", 64)
-	outcome := parseChecksumManifest(hash+"  tool\n", checksumManifestRequest{Target: "tool", Asset: checksumAsset{Name: "checksums.txt"}})
-	if outcome.Failure == nil || outcome.Failure.Reason != checksumUnsupportedAlgorithmFailure {
+	outcome := parseManifestWithTargetCandidate(hash+"  tool\n", checksumManifestRequest{Target: "tool", Manifest: "checksums.txt"})
+	if failureReason(outcome) != checksumUnsupportedAlgorithmFailure {
 		t.Fatalf("unexpected binding: %#v", outcome)
 	}
 }
@@ -200,8 +191,8 @@ func TestParseChecksumManifestRequiresExplicitGNUAlgorithm(t *testing.T) {
 func TestParseChecksumManifestRejectsDuplicateAndMalformedTargetRecords(t *testing.T) {
 	hash := strings.Repeat("d", 64)
 	for _, content := range []string{hash + "  tool\n" + hash + "  tool\n", hash + "  tool\n" + strings.Repeat("e", 64) + "  tool\n", "not-a-hash  tool\n"} {
-		outcome := parseChecksumManifest(content, checksumManifestRequest{Target: "tool", Asset: checksumAsset{Name: "checksums.sha256"}})
-		if outcome.Failure == nil || outcome.Failure.Reason != checksumParsingFailure {
+		outcome := parseManifestWithTargetCandidate(content, checksumManifestRequest{Target: "tool", Manifest: "checksums.sha256"})
+		if failureReason(outcome) != checksumParsingFailure {
 			t.Fatalf("unexpected outcome: %#v", outcome)
 		}
 	}
@@ -209,8 +200,8 @@ func TestParseChecksumManifestRejectsDuplicateAndMalformedTargetRecords(t *testi
 
 func TestParseChecksumManifestAllowsUnambiguousBasename(t *testing.T) {
 	hash := strings.Repeat("e", 64)
-	outcome := parseChecksumManifest(hash+"  release/tool\n", checksumManifestRequest{
-		Target: "linux/tool", Candidates: []string{"linux/tool", "darwin/other"}, Asset: checksumAsset{Name: "checksums.sha256"},
+	outcome := parseManifestWithTargetCandidate(hash+"  release/tool\n", checksumManifestRequest{
+		Target: "linux/tool", Candidates: []string{"linux/tool", "darwin/other"}, Manifest: "checksums.sha256",
 	})
 	if outcome.Expected == nil || outcome.Expected.Hash != hash {
 		t.Fatalf("unexpected outcome: %#v", outcome)
@@ -219,20 +210,20 @@ func TestParseChecksumManifestAllowsUnambiguousBasename(t *testing.T) {
 
 func TestParseChecksumManifestRejectsAmbiguousBasename(t *testing.T) {
 	hash := strings.Repeat("e", 64)
-	outcome := parseChecksumManifest(hash+"  tool\n", checksumManifestRequest{
-		Target: "linux/tool", Candidates: []string{"linux/tool", "darwin/tool"}, Asset: checksumAsset{Name: "checksums.sha256"},
+	outcome := parseManifestWithTargetCandidate(hash+"  tool\n", checksumManifestRequest{
+		Target: "linux/tool", Candidates: []string{"linux/tool", "darwin/tool"}, Manifest: "checksums.sha256",
 	})
-	if outcome.Failure == nil || outcome.Failure.Reason != checksumParsingFailure {
+	if failureReason(outcome) != checksumParsingFailure {
 		t.Fatalf("unexpected outcome: %#v", outcome)
 	}
 }
 
 func TestParseChecksumManifestRejectsMalformedApplicableHashOrderRows(t *testing.T) {
 	for _, target := range []string{"tool", "linux/tool"} {
-		outcome := parseChecksumManifest(target+" deadbeef\n", checksumManifestRequest{
-			Target: target, Candidates: []string{target}, Asset: checksumAsset{Name: "checksums.txt"}, HashOrder: []string{"crc32", "sha256"},
+		outcome := parseManifestWithTargetCandidate(target+" deadbeef\n", checksumManifestRequest{
+			Target: target, Candidates: []string{target}, Manifest: "checksums.txt", HashOrder: []string{"crc32", "sha256"},
 		})
-		if outcome.Failure == nil || outcome.Failure.Reason != checksumParsingFailure {
+		if failureReason(outcome) != checksumParsingFailure {
 			t.Fatalf("unexpected binding for %q: %#v", target, outcome)
 		}
 	}
@@ -252,7 +243,7 @@ func TestChecksumHashOrderBindsToMatchingManifestAndRejectsMultipleDeclarations(
 	}))
 	defer server.Close()
 
-	binding := checksumBindingForAsset("tool", []checksumAsset{
+	binding := checksumBindingForAsset("tool", []*assets.Asset{
 		{Name: "checksums.txt", URL: server.URL + "/manifest"},
 		{Name: "checksums_hashes_order", URL: server.URL + "/order"},
 		{Name: "other_hashes_order", URL: "://unrelated"},
@@ -261,12 +252,12 @@ func TestChecksumHashOrderBindsToMatchingManifestAndRejectsMultipleDeclarations(
 		t.Fatalf("unexpected binding: %#v", binding)
 	}
 
-	binding = checksumBindingForAsset("tool", []checksumAsset{
+	binding = checksumBindingForAsset("tool", []*assets.Asset{
 		{Name: "checksums.txt", URL: server.URL + "/manifest"},
 		{Name: "checksums_hashes_order", URL: server.URL + "/order"},
 		{Name: "checksums_hashes_order.backup", URL: server.URL + "/order"},
 	}, nil)
-	if binding.Failure == nil || binding.Failure.Reason != checksumParsingFailure {
+	if failureReason(binding) != checksumParsingFailure {
 		t.Fatalf("unexpected binding: %#v", binding)
 	}
 }
@@ -282,7 +273,7 @@ func TestChecksumHashOrderAssociationIsCaseSensitive(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	binding := checksumBindingForAsset("tool", []checksumAsset{
+	binding := checksumBindingForAsset("tool", []*assets.Asset{
 		{Name: "Checksums.txt", URL: server.URL + "/manifest"},
 		{Name: "checksums_hashes_order", URL: "://must-not-be-fetched"},
 	}, nil)
@@ -306,7 +297,7 @@ func TestChecksumBindingSkipsUnrelatedGenericManifestsAndContinues(t *testing.T)
 		}
 	}))
 	defer server.Close()
-	binding := checksumBindingForAsset("tool", []checksumAsset{
+	binding := checksumBindingForAsset("tool", []*assets.Asset{
 		{Name: "checksums.txt", URL: server.URL + "/unavailable"},
 		{Name: "release-checksums.txt", URL: server.URL + "/unrelated"},
 		{Name: "checksums.sha256", URL: server.URL + "/valid"},
@@ -327,7 +318,7 @@ func TestChecksumBindingIgnoresUnrelatedMixedRecordsBeforeTargetBSDRecord(t *tes
 		}, "\n")))
 	}))
 	defer server.Close()
-	binding := checksumBindingForAsset("tool", []checksumAsset{{Name: "checksums.txt", URL: server.URL}}, nil)
+	binding := checksumBindingForAsset("tool", []*assets.Asset{{Name: "checksums.txt", URL: server.URL}}, nil)
 	if binding.Failure != nil || binding.Expected == nil || binding.Expected.Hash != hash {
 		t.Fatalf("unexpected binding: %#v", binding)
 	}
@@ -338,74 +329,108 @@ func TestChecksumBindingReportsGenericManifestScanFailure(t *testing.T) {
 		_, _ = w.Write([]byte(strings.Repeat("x", maxChecksumLineBytes+1)))
 	}))
 	defer server.Close()
-	binding := checksumBindingForAsset("tool", []checksumAsset{{Name: "checksums.txt", URL: server.URL}}, nil)
-	if binding.Failure == nil || binding.Failure.Reason != checksumParsingFailure {
+	binding := checksumBindingForAsset("tool", []*assets.Asset{{Name: "checksums.txt", URL: server.URL}}, nil)
+	if failureReason(binding) != checksumParsingFailure {
 		t.Fatalf("unexpected binding: %#v", binding)
 	}
 }
 
 func TestParseChecksumManifestReportsUnsupportedAndOversizedInput(t *testing.T) {
-	unsupported := parseChecksumManifest("", checksumManifestRequest{Target: "tool", Asset: checksumAsset{Name: "tool.sha512"}})
-	if unsupported.Failure == nil || unsupported.Failure.Reason != checksumUnsupportedAlgorithmFailure {
+	unsupported := checksumBindingForAsset("tool", []*assets.Asset{{Name: "tool.sha512", URL: "://never-fetched"}}, nil)
+	if failureReason(unsupported) != checksumUnsupportedAlgorithmFailure {
 		t.Fatalf("unexpected unsupported outcome: %#v", unsupported)
 	}
-	overlong := parseChecksumManifestReader(strings.NewReader(strings.Repeat("x", maxChecksumLineBytes+1)), checksumManifestRequest{Target: "tool", Asset: checksumAsset{Name: "checksums.txt"}})
-	if overlong.Failure == nil || overlong.Failure.Reason != checksumParsingFailure {
+	overlong := parseManifestWithTargetCandidate(strings.Repeat("x", maxChecksumLineBytes+1), checksumManifestRequest{Target: "tool", Manifest: "checksums.txt"})
+	if failureReason(overlong) != checksumParsingFailure {
 		t.Fatalf("unexpected oversized outcome: %#v", overlong)
 	}
-	bsdUnsupported := parseChecksumManifest("SHA512 (tool) = deadbeef\n", checksumManifestRequest{Target: "tool", Asset: checksumAsset{Name: "checksums.txt"}})
-	if bsdUnsupported.Failure == nil || bsdUnsupported.Failure.Reason != checksumUnsupportedAlgorithmFailure {
+	bsdUnsupported := parseManifestWithTargetCandidate("SHA512 (tool) = deadbeef\n", checksumManifestRequest{Target: "tool", Manifest: "checksums.txt"})
+	if failureReason(bsdUnsupported) != checksumUnsupportedAlgorithmFailure {
 		t.Fatalf("unexpected BSD outcome: %#v", bsdUnsupported)
 	}
 }
 
-func TestChecksumOutcomesKeepExpectationSeparateFromVerification(t *testing.T) {
+func TestChecksumBindingIgnoresManifestsOfOtherAlgorithms(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sha256":
+			_, _ = w.Write([]byte(hash + "  talosctl-linux-amd64\n"))
+		default:
+			t.Errorf("fetched %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	sha256 := &assets.Asset{Name: "sha256sum.txt", URL: server.URL + "/sha256"}
+	sha512 := &assets.Asset{Name: "sha512sum.txt", URL: server.URL + "/sha512"}
+	binary := &assets.Asset{Name: "talosctl-linux-amd64", URL: server.URL + "/binary"}
+
+	for name, candidates := range map[string][]*assets.Asset{
+		"sha512 first": {binary, sha512, sha256},
+		"sha256 first": {binary, sha256, sha512},
+	} {
+		binding := checksumBindingForAsset(binary.Name, candidates, nil)
+		if binding.Failure != nil || binding.Expected == nil || binding.Expected.Hash != hash {
+			t.Errorf("%s: binding = %#v, want the sha256 manifest", name, binding)
+		}
+	}
+	if binding := checksumBindingForAsset(binary.Name, []*assets.Asset{binary, sha512}, nil); binding.Failure != nil || binding.Expected != nil {
+		t.Errorf("sha512 manifest only: binding = %#v, want no checksum", binding)
+	}
+	if binding := checksumBindingForAsset(binary.Name, []*assets.Asset{binary, {Name: binary.Name + ".sha512", URL: "://never-fetched"}, sha256}, nil); failureReason(binding) != checksumUnsupportedAlgorithmFailure {
+		t.Errorf("sha512 sidecar of the target: binding = %#v, want an unsupported algorithm", binding)
+	}
+}
+
+func TestChecksumExpectationIsNotAFailure(t *testing.T) {
 	hash := strings.Repeat("f", 64)
-	expected := parseChecksumManifest(hash, checksumManifestRequest{Target: "tool", Asset: checksumAsset{Name: "tool.sha256"}})
+	expected := parseManifestWithTargetCandidate(hash, checksumManifestRequest{Target: "tool", Manifest: "tool.sha256"})
 	if expected.Failure != nil || expected.Expected == nil {
 		t.Fatalf("expectation was treated as verified: %#v", expected)
-	}
-	verified := verifyChecksum(hash, hash)
-	if verified.State != checksumVerified {
-		t.Fatalf("unexpected verified outcome: %#v", verified)
-	}
-	mismatch := verifyChecksum(hash, strings.Repeat("0", 64))
-	if mismatch.State != checksumFailed || mismatch.Reason != checksumMismatchFailure {
-		t.Fatalf("unexpected mismatch outcome: %#v", mismatch)
 	}
 }
 
 func TestChecksumVerificationErrorMapsAssetMismatch(t *testing.T) {
 	err := checksumVerificationError(fmt.Errorf("wrapped: %w", assets.ErrChecksumMismatch))
 	var integrityErr *checksumIntegrityError
-	if !errors.As(err, &integrityErr) || integrityErr.State != checksumFailed || integrityErr.Reason != checksumMismatchFailure {
+	if !errors.As(err, &integrityErr) || integrityErr.Reason != checksumMismatchFailure {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
-func TestParseChecksumManifestReportsReaderErrors(t *testing.T) {
-	outcome := parseChecksumManifestReader(errorReader{}, checksumManifestRequest{Target: "tool", Asset: checksumAsset{Name: "checksums.txt"}})
-	if outcome.Failure == nil || outcome.Failure.Reason != checksumParsingFailure || !errors.Is(outcome.Failure.Err, errReader) {
-		t.Fatalf("unexpected outcome: %#v", outcome)
-	}
-}
-
 func TestChecksumBindingForAssetReportsRetrievalFailure(t *testing.T) {
-	outcome := checksumBindingForAsset("tool", []checksumAsset{{Name: "tool.sha256", URL: "://bad-url"}}, nil)
-	if outcome.Failure == nil || outcome.Failure.Reason != checksumRetrievalFailure {
+	outcome := checksumBindingForAsset("tool", []*assets.Asset{{Name: "tool.sha256", URL: "://bad-url"}}, nil)
+	if failureReason(outcome) != checksumRetrievalFailure {
 		t.Fatalf("unexpected outcome: %#v", outcome)
 	}
 }
 
 func TestChecksumBindingForAssetIgnoresUnrelatedSidecars(t *testing.T) {
-	outcome := checksumBindingForAsset("tool.zip", []checksumAsset{{Name: "other.zip.sha256", URL: "://bad-url"}}, nil)
+	outcome := checksumBindingForAsset("tool.zip", []*assets.Asset{{Name: "other.zip.sha256", URL: "://bad-url"}}, nil)
 	if outcome.Expected != nil || outcome.Failure != nil {
 		t.Fatalf("unexpected outcome: %#v", outcome)
 	}
 }
 
-var errReader = errors.New("read failure")
+// parseManifestWithTargetCandidate parses a manifest for a release whose only
+// asset is the target, unless the request lists its assets.
+func parseManifestWithTargetCandidate(content string, request checksumManifestRequest) checksumBindingResult {
+	if request.Candidates == nil {
+		request.Candidates = []string{request.Target}
+	}
+	return parseChecksumManifest(content, request)
+}
 
-type errorReader struct{}
+func failureReason(binding checksumBindingResult) checksumFailureReason {
+	var integrityErr *checksumIntegrityError
+	if !errors.As(binding.Failure, &integrityErr) {
+		return ""
+	}
+	return integrityErr.Reason
+}
 
-func (errorReader) Read([]byte) (int, error) { return 0, errReader }
+// parseSHA256Checksum binds fileName to its SHA-256 in content as manifest would.
+func parseSHA256Checksum(content, fileName, manifest string, hashOrder []string) *expectedChecksum {
+	return parseManifestWithTargetCandidate(content, checksumManifestRequest{Target: fileName, Candidates: []string{fileName}, Manifest: manifest, HashOrder: hashOrder}).Expected
+}

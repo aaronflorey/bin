@@ -4,10 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/aaronflorey/bin/pkg/completion"
 	"github.com/aaronflorey/bin/pkg/config"
+	"github.com/aaronflorey/bin/pkg/digest"
 	"github.com/aaronflorey/bin/pkg/providers"
+	"github.com/caarlos0/log"
 	"github.com/spf13/cobra"
 )
 
@@ -18,8 +22,6 @@ type completionsCmd struct {
 type completionSyncCmd struct {
 	cmd *cobra.Command
 }
-
-var completionProviderFactory = newProviderWithPolicy
 
 func newCompletionsCmd() *completionsCmd {
 	root := &completionsCmd{}
@@ -59,7 +61,7 @@ func (root *completionSyncCmd) run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	binaryPath, err := getBinPath(binaryInput)
+	binaryPath, err := lookupManagedBinary(config.Get().Bins, binaryInput)
 	if err != nil {
 		return err
 	}
@@ -67,36 +69,12 @@ func (root *completionSyncCmd) run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := validateDirectManagedBinary(binary); err != nil {
-		return err
-	}
-	if err := verifyManagedBinaryHash(binary, binary.Hash); err != nil {
-		return err
-	}
 
-	command := filepath.Base(expandTrackedBinaryPath(binary.Path))
-	if generatorArgs != nil || !bundledCompletionFetchEligible(binary) {
-		destination, err := syncNativeCompletion(binaryPath, shell, command, generatorArgs)
-		if err != nil {
-			return err
-		}
-		writeCompletionSetupGuidance(cmd, shell, destination)
-		return nil
+	var bundled completion.BundledSource
+	if bundledCompletionFetchEligible(binary) {
+		bundled = func() ([]byte, error) { return fetchBundledCompletion(binary, shell, completion.Command(binary)) }
 	}
-
-	bundled, found, err := fetchBundledCompletion(binary, shell, command)
-	if err != nil {
-		return err
-	}
-	if found {
-		destination, err := publishManagedCompletion(binary.Path, binary.Hash, shell, command, bundled)
-		if err != nil {
-			return err
-		}
-		writeCompletionSetupGuidance(cmd, shell, destination)
-		return nil
-	}
-	destination, err := syncNativeCompletion(binaryPath, shell, command, generatorArgs)
+	destination, err := completion.Install(binaryPath, shell, bundled, generatorArgs)
 	if err != nil {
 		return err
 	}
@@ -108,88 +86,64 @@ func (root *completionSyncCmd) run(cmd *cobra.Command, args []string) error {
 // fetch operation pulls an image or runs a local build. Other managed sources
 // use their ordinary provider construction and fetch path.
 func bundledCompletionFetchEligible(binary *config.Binary) bool {
-	source := strings.ToLower(strings.TrimSpace(binary.URL))
-	if source == "" {
-		return false
-	}
-	if strings.HasPrefix(source, "docker://") || strings.HasPrefix(source, "goinstall://") {
-		return false
-	}
-
-	switch strings.ToLower(strings.TrimSpace(binary.Provider)) {
-	case "docker", "goinstall":
-		return false
-	default:
-		return true
-	}
+	source := strings.TrimSpace(binary.URL)
+	return source != "" && providers.SideEffect(source, binary.Provider) == ""
 }
 
 // fetchBundledCompletion refetches an HTTP-managed artifact using the same
-// stored selection that lifecycle operations use. The artifact stream is
-// always closed before its bounded completion bytes are returned.
-func fetchBundledCompletion(binary *config.Binary, shell, command string) ([]byte, bool, error) {
+// stored selection that lifecycle operations use. It returns the bundled script
+// only when the fetched executable is the one installed, and nil when the
+// release has none.
+func fetchBundledCompletion(binary *config.Binary, shell, command string) ([]byte, error) {
 	fetchOpts := providers.FetchOpts{
 		Version:                  binary.Version,
 		BundledCompletionShell:   shell,
 		BundledCompletionCommand: command,
 	}
-	if err := lifecycleForMode(installModeBinary).applyStoredFetch(binary, &fetchOpts); err != nil {
-		return nil, false, err
+	if err := applyStoredFetch(binary, &fetchOpts); err != nil {
+		return nil, err
 	}
 
-	provider, err := completionProviderFactory(binary.URL, binary.Provider)
+	provider, err := newProvider(binary.URL, binary.Provider)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	file, fetchErr := provider.Fetch(&fetchOpts)
-	if fetchErr != nil {
-		return nil, false, closeFetchedCompletionFile(file, fetchErr)
+	file, err := provider.Fetch(&fetchOpts)
+	if err != nil {
+		return nil, err
 	}
 	if file == nil {
-		return nil, false, errors.New("provider returned no fetched binary")
+		return nil, errors.New("provider returned no fetched binary")
 	}
 	if len(file.BundledCompletion) == 0 {
-		return nil, false, closeFetchedCompletionFile(file, nil)
+		return nil, file.Close()
 	}
 	if file.Data == nil {
-		return nil, false, closeFetchedCompletionFile(file, errors.New("provider returned bundled completion without executable bytes"))
+		return nil, errors.Join(errors.New("provider returned bundled completion without executable bytes"), file.Close())
 	}
 
-	fetchedHash, hashErr := file.Hash()
-	if err := closeFetchedCompletionFile(file, hashErr); err != nil {
-		return nil, false, err
+	fetchedHash, hashErr := digest.Reader(file.Data)
+	if err := errors.Join(hashErr, file.Close()); err != nil {
+		return nil, err
 	}
-	if !strings.EqualFold(fmt.Sprintf("%x", fetchedHash), binary.Hash) {
-		return nil, false, nil
+	if !digest.Matches(fetchedHash, binary.Hash) {
+		log.Debugf("Ignoring bundled completion: the fetched executable differs from the installed %s", binary.Path)
+		return nil, nil
 	}
-
-	return append([]byte(nil), file.BundledCompletion...), true, nil
-}
-
-func closeFetchedCompletionFile(file *providers.File, resultErr error) error {
-	if file == nil {
-		return resultErr
-	}
-	return errors.Join(resultErr, closeFetchedFile(file))
+	return file.BundledCompletion, nil
 }
 
 func parseCompletionSyncArgs(args []string, argsLenAtDash int) (string, string, []string, error) {
 	commandArgs := args
 	var generatorArgs []string
 	if argsLenAtDash >= 0 {
-		if argsLenAtDash > len(args) {
-			return "", "", nil, fmt.Errorf("invalid completion generator arguments")
-		}
 		commandArgs = args[:argsLenAtDash]
-		generatorArgs = append([]string(nil), args[argsLenAtDash:]...)
-	}
-	if len(generatorArgs) == 0 {
-		generatorArgs = nil
+		generatorArgs = slices.Clone(args[argsLenAtDash:])
 	}
 	if len(commandArgs) != 2 {
 		return "", "", nil, fmt.Errorf("completions sync requires exactly one binary and one shell")
 	}
-	if _, err := completionFilename(commandArgs[1], "command"); err != nil {
+	if err := completion.ValidateShell(commandArgs[1]); err != nil {
 		return "", "", nil, err
 	}
 	return commandArgs[0], commandArgs[1], generatorArgs, nil

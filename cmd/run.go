@@ -5,24 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/aaronflorey/bin/pkg/assets"
+	"github.com/aaronflorey/bin/pkg/binfs"
 	"github.com/aaronflorey/bin/pkg/providers"
 	"github.com/caarlos0/log"
+	"github.com/moby/sys/atomicwriter"
 	"github.com/spf13/cobra"
 )
 
 type runCmd struct {
 	cmd          *cobra.Command
 	opts         runOpts
-	newProvider  providerFactory
 	userCacheDir func() (string, error)
-	execCommand  func(string, ...string) *exec.Cmd
 }
 
 type runOpts struct {
@@ -38,11 +38,7 @@ type runTarget struct {
 }
 
 func newRunCmd() *runCmd {
-	root := &runCmd{
-		newProvider:  newProviderWithPolicy,
-		userCacheDir: os.UserCacheDir,
-		execCommand:  exec.Command,
-	}
+	root := &runCmd{userCacheDir: os.UserCacheDir}
 	cmd := &cobra.Command{
 		Use:           "run <url> [-- args...]",
 		Short:         "Downloads a binary into cache and runs it",
@@ -56,58 +52,36 @@ func newRunCmd() *runCmd {
 				return err
 			}
 
-			resolved, err := resolveFetchRequest(target.url, root.opts.provider, providers.FetchOpts{
+			resolved := resolveFetchRequest(target.url, root.opts.provider, providers.FetchOpts{
 				All:            root.opts.all,
 				AutoSelect:     root.opts.autoSelect,
 				NonInteractive: root.opts.nonInteractive,
 			})
+
+			userCacheDir, err := root.userCacheDir()
+			if err != nil {
+				return err
+			}
+			cache, err := loadRunCache(filepath.Join(userCacheDir, "bin"))
 			if err != nil {
 				return err
 			}
 
-			versionKey, err := runVersionKey(root.newProvider, resolved.url, root.opts.provider, resolved.fetchOpts.Version)
+			cachedPath, err := root.cachedBinary(cache, resolved)
 			if err != nil {
 				return err
 			}
-			if versionKey != "" {
-				cachedPath, ok, err := lookupCachedRunBinary(root.userCacheDir, resolved.url, versionKey)
+			if cachedPath == "" {
+				cachedPath, err = root.fetchIntoCache(cache, resolved)
 				if err != nil {
 					return err
 				}
-				if ok {
-					if err := pruneOldCachedRunBinaries(root.userCacheDir, resolved.url, versionKey, cachedPath); err != nil {
-						return err
-					}
-					log.Infof("Reusing cached binary %s", cachedPath)
-					return executeCachedBinary(cmd, root.execCommand, cachedPath, target.args)
-				}
 			}
-
-			_, file, err := fetchBinary(root.newProvider, resolved.url, root.opts.provider, resolved.fetchOpts, false)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = closeFetchedFile(file) }()
-
-			cachePath, err := runCachePath(root.userCacheDir, file.Name, file.Version)
-			if err != nil {
+			if err := cache.save(); err != nil {
 				return err
 			}
 
-			if err := ensureCachedBinary(file, cachePath); err != nil {
-				return err
-			}
-
-			if file.Version != "" {
-				if err := recordCachedRunBinary(root.userCacheDir, resolved.url, file.Version, cachePath); err != nil {
-					return err
-				}
-				if err := pruneOldCachedRunBinaries(root.userCacheDir, resolved.url, file.Version, cachePath); err != nil {
-					return err
-				}
-			}
-
-			return executeCachedBinary(cmd, root.execCommand, cachePath, target.args)
+			return executeCachedBinary(cmd, cachedPath, target.args)
 		},
 	}
 
@@ -127,15 +101,12 @@ func parseRunTarget(args []string, argsLenAtDash int) (*runTarget, error) {
 	if argsLenAtDash >= 0 {
 		urlArgs = args[:argsLenAtDash]
 		passthroughArgs = args[argsLenAtDash:]
-		if len(passthroughArgs) > 0 && passthroughArgs[0] == "--" {
-			passthroughArgs = passthroughArgs[1:]
-		}
 	} else if len(args) >= 1 {
 		urlArgs = args[:1]
 		passthroughArgs = args[1:]
-		if len(passthroughArgs) > 0 && passthroughArgs[0] == "--" {
-			passthroughArgs = passthroughArgs[1:]
-		}
+	}
+	if len(passthroughArgs) > 0 && passthroughArgs[0] == "--" {
+		passthroughArgs = passthroughArgs[1:]
 	}
 
 	if len(urlArgs) != 1 {
@@ -145,47 +116,73 @@ func parseRunTarget(args []string, argsLenAtDash int) (*runTarget, error) {
 	return &runTarget{url: urlArgs[0], args: passthroughArgs}, nil
 }
 
-func runCachePath(userCacheDir func() (string, error), name, version string) (string, error) {
-	cacheDir, err := userCacheDir()
+// cachedBinary returns the cached executable for the release a run would
+// fetch, or "" when it must be fetched.
+func (root *runCmd) cachedBinary(cache *runCache, resolved *resolvedFetchRequest) (string, error) {
+	version, err := root.runVersion(resolved)
+	if err != nil || version == "" {
+		return "", err
+	}
+
+	path, ok := cache.lookup(resolved.url, version)
+	if !ok {
+		return "", nil
+	}
+	if err := cache.pruneOthers(resolved.url, version, path); err != nil {
+		return "", err
+	}
+	log.Infof("Reusing cached binary %s", path)
+	return path, nil
+}
+
+// runVersion is the release version a run will use: the requested one, or the
+// provider's latest. It is "" when the provider names no release.
+func (root *runCmd) runVersion(resolved *resolvedFetchRequest) (string, error) {
+	if version := resolved.fetchOpts.Version; version != "" {
+		return version, nil
+	}
+
+	p, err := newProvider(resolved.url, root.opts.provider)
 	if err != nil {
 		return "", err
 	}
-	if err := assets.ValidatePortableName(name); err != nil {
-		return "", fmt.Errorf("invalid fetched binary name: %w", err)
+	release, err := p.GetLatestVersion()
+	if err != nil || release == nil {
+		return "", err
 	}
-
-	fileName := assets.SanitizeName(name, version)
-	if fileName == "" {
-		fileName = name
-	}
-	if version != "" {
-		fileName = fmt.Sprintf("%s-%s", fileName, runCacheVersionComponent(version))
-	}
-	if err := assets.ValidatePortableName(fileName); err != nil {
-		return "", fmt.Errorf("invalid cache filename: %w", err)
-	}
-
-	return filepath.Join(cacheDir, "bin", fileName), nil
+	return release.Version, nil
 }
 
-func runCacheVersionComponent(version string) string {
-	if assets.ValidatePortableName(version) == nil {
-		if strings.HasPrefix(version, "~") {
-			return "~" + version
-		}
-		return version
+// fetchIntoCache downloads the release, stores it in the cache and records it,
+// dropping cached versions it supersedes.
+func (root *runCmd) fetchIntoCache(cache *runCache, resolved *resolvedFetchRequest) (string, error) {
+	_, file, err := fetchBinary(resolved.url, root.opts.provider, resolved.fetchOpts, false)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = file.Close() }()
+
+	cachePath, err := cache.pathFor(file.Name, file.Version)
+	if err != nil {
+		return "", err
+	}
+	if err := ensureCachedBinary(file, cachePath); err != nil {
+		return "", err
 	}
 
-	return "~" + base64.RawURLEncoding.EncodeToString([]byte(version))
+	if file.Version != "" {
+		cache.record(resolved.url, file.Version, cachePath)
+		if err := cache.pruneOthers(resolved.url, file.Version, cachePath); err != nil {
+			return "", err
+		}
+	}
+	return cachePath, nil
 }
 
 func ensureCachedBinary(file *providers.File, cachePath string) error {
 	if info, err := os.Stat(cachePath); err == nil {
 		if info.IsDir() {
 			return fmt.Errorf("cache path %s is a directory", cachePath)
-		}
-		if err := assets.ValidateRunnablePayload(cachePath, file.Name); err != nil {
-			return fmt.Errorf("cached binary %s is unsafe; remove it and retry: %w", cachePath, err)
 		}
 		log.Infof("Reusing cached binary %s", cachePath)
 		return nil
@@ -197,198 +194,173 @@ func ensureCachedBinary(file *providers.File, cachePath string) error {
 		return err
 	}
 
-	_, err := saveToDisk(file, cachePath, false)
+	fs := binfs.New(false)
+	staged, err := prepareStagedBinary(file, cachePath, fs)
 	if err != nil {
 		return fmt.Errorf("error caching binary: %w", err)
 	}
-
-	return nil
-}
-
-func closeFetchedFile(file *providers.File) error {
-	if file == nil {
-		return nil
-	}
-	closer, ok := file.Data.(io.Closer)
-	if !ok {
-		return nil
-	}
-	if err := closer.Close(); err != nil {
-		log.Debugf("Error closing fetched binary stream: %v", err)
-		return err
+	defer staged.Discard()
+	if err := fs.Publish(staged.Path, cachePath); err != nil {
+		return fmt.Errorf("error caching binary: %w", err)
 	}
 	return nil
 }
 
-func runVersionKey(newProvider providerFactory, normalizedURL, forcedProvider, requestedVersion string) (string, error) {
-	if requestedVersion != "" {
-		return requestedVersion, nil
-	}
-
-	p, err := newProvider(normalizedURL, forcedProvider)
-	if err != nil {
-		return "", err
-	}
-
-	release, err := p.GetLatestVersion()
-	if err != nil {
-		return "", err
-	}
-	if release == nil {
-		return "", nil
-	}
-
-	return release.Version, nil
+// runCache indexes the executables `bin run` has downloaded by source URL and
+// release version. It is loaded once per run, changed in memory, and saved
+// once. On disk the index is flat, mapping "url|version" to the path.
+type runCache struct {
+	dir   string
+	index map[string]map[string]string // url -> version -> executable path
+	dirty bool
 }
 
-func runCacheIndexPath(userCacheDir func() (string, error)) (string, error) {
-	cacheDir, err := userCacheDir()
+func (c *runCache) indexPath() string {
+	return filepath.Join(c.dir, "run-index.json")
+}
+
+func loadRunCache(dir string) (*runCache, error) {
+	cache := &runCache{dir: dir, index: map[string]map[string]string{}}
+	raw, err := os.ReadFile(cache.indexPath())
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(raw) == 0) {
+		return cache, nil
+	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return filepath.Join(cacheDir, "bin", "run-index.json"), nil
-}
-
-func runCacheKey(url, version string) string {
-	return fmt.Sprintf("%s|%s", url, version)
-}
-
-func runCacheKeyPrefix(url string) string {
-	return url + "|"
-}
-
-func loadRunCacheIndex(path string) (map[string]string, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return map[string]string{}, nil
+	var flat map[string]string
+	if err := json.Unmarshal(raw, &flat); err != nil {
+		return nil, err
+	}
+	for key, path := range flat {
+		// Versions are release tags; a URL is the part that may contain "|".
+		if i := strings.LastIndex(key, "|"); i >= 0 {
+			cache.put(key[:i], key[i+1:], path)
 		}
-		return nil, err
 	}
-
-	out := map[string]string{}
-	if len(raw) == 0 {
-		return out, nil
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
-	}
-
-	return out, nil
+	return cache, nil
 }
 
-func saveRunCacheIndex(path string, index map[string]string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+func (c *runCache) save() error {
+	if !c.dirty {
+		return nil
+	}
+	if err := os.MkdirAll(c.dir, 0o755); err != nil {
 		return err
 	}
 
-	raw, err := json.MarshalIndent(index, "", "    ")
+	flat := map[string]string{}
+	for url, versions := range c.index {
+		for version, path := range versions {
+			flat[url+"|"+version] = path
+		}
+	}
+	raw, err := json.MarshalIndent(flat, "", "    ")
 	if err != nil {
 		return err
 	}
-
-	return os.WriteFile(path, raw, 0o644)
+	return atomicwriter.WriteFile(c.indexPath(), raw, 0o644)
 }
 
-func lookupCachedRunBinary(userCacheDir func() (string, error), normalizedURL, version string) (string, bool, error) {
-	indexPath, err := runCacheIndexPath(userCacheDir)
-	if err != nil {
-		return "", false, err
+// pathFor is where the executable of one release is stored. The version is
+// part of the filename, encoded when it is not a portable name.
+func (c *runCache) pathFor(name, version string) (string, error) {
+	if err := binfs.ValidatePortableName(name); err != nil {
+		return "", fmt.Errorf("invalid fetched binary name: %w", err)
 	}
 
-	index, err := loadRunCacheIndex(indexPath)
-	if err != nil {
-		return "", false, err
+	fileName := assets.SanitizeName(name, version)
+	if version != "" {
+		fileName = fmt.Sprintf("%s-%s", fileName, runCacheVersionComponent(version))
+	}
+	if err := binfs.ValidatePortableName(fileName); err != nil {
+		return "", fmt.Errorf("invalid cache filename: %w", err)
 	}
 
-	path, ok := index[runCacheKey(normalizedURL, version)]
+	return filepath.Join(c.dir, fileName), nil
+}
+
+func runCacheVersionComponent(version string) string {
+	if binfs.ValidatePortableName(version) == nil {
+		if strings.HasPrefix(version, "~") {
+			return "~" + version
+		}
+		return version
+	}
+
+	return "~" + base64.RawURLEncoding.EncodeToString([]byte(version))
+}
+
+// lookup returns the cached executable of a release. An entry whose file is
+// gone is dropped.
+func (c *runCache) lookup(url, version string) (string, bool) {
+	path, ok := c.index[url][version]
 	if !ok {
-		return "", false, nil
+		return "", false
 	}
 
 	if info, err := os.Stat(path); err == nil && !info.IsDir() {
-		return path, true, nil
+		return path, true
 	}
 
-	delete(index, runCacheKey(normalizedURL, version))
-	if err := saveRunCacheIndex(indexPath, index); err != nil {
-		return "", false, err
-	}
-
-	return "", false, nil
+	c.forget(url, version)
+	return "", false
 }
 
-func recordCachedRunBinary(userCacheDir func() (string, error), normalizedURL, version, path string) error {
-	indexPath, err := runCacheIndexPath(userCacheDir)
-	if err != nil {
-		return err
+func (c *runCache) put(url, version, path string) {
+	if c.index[url] == nil {
+		c.index[url] = map[string]string{}
 	}
-
-	index, err := loadRunCacheIndex(indexPath)
-	if err != nil {
-		return err
-	}
-
-	index[runCacheKey(normalizedURL, version)] = path
-	return saveRunCacheIndex(indexPath, index)
+	c.index[url][version] = path
 }
 
-func pruneOldCachedRunBinaries(userCacheDir func() (string, error), normalizedURL, currentVersion, currentPath string) error {
-	indexPath, err := runCacheIndexPath(userCacheDir)
-	if err != nil {
-		return err
-	}
+func (c *runCache) record(url, version, path string) {
+	c.put(url, version, path)
+	c.dirty = true
+}
 
-	index, err := loadRunCacheIndex(indexPath)
-	if err != nil {
-		return err
+func (c *runCache) forget(url, version string) {
+	delete(c.index[url], version)
+	if len(c.index[url]) == 0 {
+		delete(c.index, url)
 	}
+	c.dirty = true
+}
 
-	prefix := runCacheKeyPrefix(normalizedURL)
-	pathsToMaybeDelete := []string{}
-	changed := false
-	for key, path := range index {
-		if !strings.HasPrefix(key, prefix) {
-			continue
-		}
-		if key == runCacheKey(normalizedURL, currentVersion) {
-			continue
-		}
-		pathsToMaybeDelete = append(pathsToMaybeDelete, path)
-		delete(index, key)
-		changed = true
-	}
-
-	if !changed {
+// pruneOthers drops every other cached version of url and deletes their files
+// unless another entry still uses them.
+func (c *runCache) pruneOthers(url, keepVersion, keepPath string) error {
+	stale := maps.Clone(c.index[url])
+	delete(stale, keepVersion)
+	if len(stale) == 0 {
 		return nil
 	}
 
-	if err := saveRunCacheIndex(indexPath, index); err != nil {
-		return err
+	for version := range stale {
+		c.forget(url, version)
 	}
 
-	referencedPaths := map[string]struct{}{}
-	for _, path := range index {
-		referencedPaths[path] = struct{}{}
-	}
-
-	for _, path := range pathsToMaybeDelete {
-		if path == "" || path == currentPath {
-			continue
+	inUse := map[string]struct{}{keepPath: {}}
+	for _, versions := range c.index {
+		for _, path := range versions {
+			inUse[path] = struct{}{}
 		}
-		if _, stillReferenced := referencedPaths[path]; stillReferenced {
+	}
+	for _, path := range stale {
+		if _, used := inUse[path]; path == "" || used {
 			continue
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-
 	return nil
 }
 
-func executeCachedBinary(cmd *cobra.Command, execCommand func(string, ...string) *exec.Cmd, path string, args []string) error {
+var execCommand = exec.Command
+
+func executeCachedBinary(cmd *cobra.Command, path string, args []string) error {
 	if err := assets.ValidateRunnablePayload(path, filepath.Base(path)); err != nil {
 		return fmt.Errorf("cached binary %s is unsafe; remove it and retry: %w", path, err)
 	}
@@ -400,7 +372,7 @@ func executeCachedBinary(cmd *cobra.Command, execCommand func(string, ...string)
 	if err := child.Run(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			return wrapErrorWithCode(err, exitErr.ExitCode(), "")
+			return wrapErrorWithCode(err, exitErr.ExitCode())
 		}
 		return err
 	}

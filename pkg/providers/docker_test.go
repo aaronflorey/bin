@@ -11,19 +11,33 @@ func TestParseImage(t *testing.T) {
 		name                      string
 		imageURL                  string
 		expectedRepo, expectedTag string
-		withErr                   bool
+		wantErr                   bool
 	}{
 		{name: "no host, no version", imageURL: "postgres", expectedRepo: "library/postgres", expectedTag: "latest"},
 		{name: "no host, with version", imageURL: "postgres:1.2.3", expectedRepo: "library/postgres", expectedTag: "1.2.3"},
 		{name: "with host, no version", imageURL: "quay.io/calico/node", expectedRepo: "quay.io/calico/node", expectedTag: "latest"},
 		{name: "with host, with version", imageURL: "quay.io/calico/node:1.2.3", expectedRepo: "quay.io/calico/node", expectedTag: "1.2.3"},
 		{name: "no host, with version and owner", imageURL: "hashicorp/terraform:1.2.3", expectedRepo: "hashicorp/terraform", expectedTag: "1.2.3"},
+		{name: "registry port without tag", imageURL: "registry.test:5000/team/img", expectedRepo: "registry.test:5000/team/img", expectedTag: "latest"},
+		{name: "registry port with tag", imageURL: "registry.test:5000/team/img:v2", expectedRepo: "registry.test:5000/team/img", expectedTag: "v2"},
+		{name: "explicit docker hub host", imageURL: "docker.io/library/postgres:16", expectedRepo: "library/postgres", expectedTag: "16"},
+		{name: "uppercase tag", imageURL: "acme/tool:V1.0-RC", expectedRepo: "acme/tool", expectedTag: "V1.0-RC"},
+		{name: "digest", imageURL: "acme/tool@sha256:" + strings.Repeat("a", 64), wantErr: true},
+		{name: "shell metacharacters", imageURL: "acme/tool:$(id)", wantErr: true},
+		{name: "uppercase repository", imageURL: "Acme/Tool", wantErr: true},
+		{name: "empty tag", imageURL: "acme/tool:", wantErr: true},
 	}
 
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			repo, tag := parseImage(test.imageURL)
+			repo, tag, err := parseImage(test.imageURL)
 			switch {
+			case test.wantErr:
+				if err == nil {
+					t.Fatalf("parseImage(%q) = %q, %q; want error", test.imageURL, repo, tag)
+				}
+			case err != nil:
+				t.Fatalf("parseImage(%q): %v", test.imageURL, err)
 			case test.expectedRepo != repo:
 				t.Errorf("expected repo was %s, got %s", test.expectedRepo, repo)
 			case test.expectedTag != tag:
@@ -42,7 +56,9 @@ func TestDockerHubRepoPath(t *testing.T) {
 	}{
 		{name: "docker hub shorthand", repo: "library/postgres", expected: "library/postgres"},
 		{name: "docker hub explicit host", repo: "docker.io/library/postgres", expected: "library/postgres"},
+		{name: "index host alias", repo: "index.docker.io/acme/tool", expected: "acme/tool"},
 		{name: "unsupported host", repo: "quay.io/calico/node", wantErr: true},
+		{name: "registry with port", repo: "registry.test:5000/node", wantErr: true},
 	}
 
 	for _, tc := range tests {

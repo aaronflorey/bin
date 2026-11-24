@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aaronflorey/bin/pkg/providers"
 	"golang.org/x/sys/windows"
 )
 
-func TestSaveToDiskLockedDestinationPreservesExistingBinary(t *testing.T) {
+func TestInstallLockedDestinationPreservesExistingBinary(t *testing.T) {
+	setupTestConfig(t)
 	dir := t.TempDir()
 	target := filepath.Join(dir, "tool.cmd")
 	const original = "@echo off\r\necho old\r\n"
@@ -30,7 +30,7 @@ func TestSaveToDiskLockedDestinationPreservesExistingBinary(t *testing.T) {
 	}
 	defer windows.CloseHandle(handle)
 
-	_, err = saveToDisk(&providers.File{Data: strings.NewReader("@echo off\r\necho new\r\n"), Name: "tool.cmd"}, target, true)
+	err = installOver(t, target, "tool.cmd", strings.NewReader("@echo off\r\necho new\r\n"))
 	if err == nil {
 		t.Fatal("expected locked destination publication failure")
 	}

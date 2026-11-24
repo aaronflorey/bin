@@ -1,25 +1,36 @@
 package providers
 
 import (
-	"encoding/json"
+	"cmp"
+	"context"
 	"fmt"
-	"net/http"
 	"os"
+	"path"
+	"regexp"
 	"strings"
 	"time"
 
+	"github.com/aaronflorey/bin/pkg/spinner"
 	"github.com/caarlos0/log"
+	"github.com/distribution/reference"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/hashicorp/go-version"
 )
 
+const (
+	dockerHubDomain  = "docker.io"
+	dockerHubTagsURL = "https://registry.hub.docker.com/v2/repositories/%s/tags?page_size=100"
+)
+
+// dockerImagePattern keeps image names and tags safe to embed in the wrapper
+// script's shell or batch command line.
+var dockerImagePattern = regexp.MustCompile(`^[A-Za-z0-9._:/-]+$`)
+
 type docker struct {
 	client    *client.Client
 	repo, tag string
-	http      *http.Client
-	tagsURL   string
 }
 
 type dockerHubTag struct {
@@ -33,48 +44,42 @@ type dockerHubTagResponse struct {
 }
 
 func (d *docker) Fetch(opts *FetchOpts) (*File, error) {
-	if len(opts.Version) > 0 {
-		// this is used by for the `ensure` command
-		d.tag = opts.Version
-	}
-	log.Infof("Pulling docker image %s:%s", d.repo, d.tag)
-	ctx, cancel := newProviderRequestContext()
-	defer cancel()
+	tag := cmp.Or(opts.Version, d.tag)
+	log.Infof("Pulling docker image %s:%s", d.repo, tag)
 
-	out, err := d.client.ImageCreate(ctx, fmt.Sprintf("%s:%s", d.repo, d.tag), image.CreateOptions{})
+	// Pulls stream for as long as the image takes to download, so they are not
+	// bound by the metadata request timeout.
+	out, err := d.client.ImageCreate(context.Background(), fmt.Sprintf("%s:%s", d.repo, tag), image.CreateOptions{})
 	if err != nil {
 		return nil, err
 	}
 	defer out.Close()
 
-	err = jsonmessage.DisplayJSONMessagesStream(
-		out,
-		os.Stderr,
-		os.Stdout.Fd(),
-		false,
-		nil)
+	err = jsonmessage.DisplayJSONMessagesStream(out, spinner.Writer(os.Stderr), os.Stdout.Fd(), false, nil)
 	if err != nil {
 		return nil, err
 	}
 
+	name := getImageName(d.repo)
 	return &File{
-		Data:        strings.NewReader(dockerWrapperScript(d.repo, d.tag)),
-		Name:        getImageName(d.repo),
-		SourceAsset: getImageName(d.repo),
-		Version:     d.tag,
+		Data:        strings.NewReader(dockerWrapperScript(d.repo, tag)),
+		Name:        name,
+		SourceAsset: name,
+		Version:     tag,
 	}, nil
 }
 
 func (d *docker) GetLatestVersion() (*ReleaseInfo, error) {
-	repo, err := dockerHubRepoPath(d.repo)
+	hubRepo, err := dockerHubRepoPath(d.repo)
 	if err != nil {
+		log.Debugf("Not checking for newer tags of %s:%s: %v", d.repo, d.tag, err)
 		return &ReleaseInfo{
 			Version: d.tag,
 			URL:     fmt.Sprintf("docker://%s:%s", d.repo, d.tag),
 		}, nil
 	}
 
-	tags, err := d.getDockerHubTags(repo)
+	tags, err := getDockerHubTags(hubRepo)
 	if err != nil {
 		return nil, err
 	}
@@ -89,11 +94,7 @@ func (d *docker) GetLatestVersion() (*ReleaseInfo, error) {
 }
 
 func (d *docker) Cleanup(opts *CleanupOpts) error {
-	if opts != nil && opts.Version != "" {
-		d.tag = opts.Version
-	}
-
-	ref := fmt.Sprintf("%s:%s", d.repo, d.tag)
+	ref := fmt.Sprintf("%s:%s", d.repo, cmp.Or(opts.Version, d.tag))
 	ctx, cancel := newProviderRequestContext()
 	defer cancel()
 
@@ -102,20 +103,13 @@ func (d *docker) Cleanup(opts *CleanupOpts) error {
 }
 
 func (d *docker) GetID() string {
-	return "docker"
+	return idDocker
 }
 
 func newDocker(imageURL string) (Provider, error) {
-	imageURL = strings.TrimPrefix(imageURL, "docker://")
-
-	repo, tag := parseImage(imageURL)
-
-	// Validate repo and tag to prevent shell/batch injection
-	if !validateDockerImage(repo) {
-		return nil, fmt.Errorf("invalid docker repository name: %q", repo)
-	}
-	if !validateDockerImage(tag) {
-		return nil, fmt.Errorf("invalid docker tag: %q", tag)
+	repo, tag, err := parseImage(imageURL)
+	if err != nil {
+		return nil, err
 	}
 
 	c, err := client.NewClientWithOpts(client.FromEnv)
@@ -123,40 +117,19 @@ func newDocker(imageURL string) (Provider, error) {
 		return nil, err
 	}
 
-	return &docker{
-		repo:    repo,
-		tag:     tag,
-		client:  c,
-		http:    newProviderHTTPClient(),
-		tagsURL: "https://registry.hub.docker.com/v2/repositories/%s/tags?page_size=100",
-	}, nil
+	return &docker{repo: repo, tag: tag, client: c}, nil
 }
 
-func (d *docker) getDockerHubTags(repo string) ([]dockerHubTag, error) {
-	next := fmt.Sprintf(d.tagsURL, repo)
+func getDockerHubTags(repo string) ([]dockerHubTag, error) {
+	httpClient := newProviderHTTPClient()
+	next := fmt.Sprintf(dockerHubTagsURL, repo)
 	tags := []dockerHubTag{}
 
 	for next != "" {
-		resp, err := d.http.Get(next)
-		if err != nil {
+		var payload dockerHubTagResponse
+		if err := getJSON(httpClient, next, &payload); err != nil {
 			return nil, fmt.Errorf("failed to query docker tags: %w", err)
 		}
-
-		var payload dockerHubTagResponse
-		decodeErr := json.NewDecoder(resp.Body).Decode(&payload)
-		closeErr := resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("failed to query docker tags: status %d", resp.StatusCode)
-		}
-
-		if decodeErr != nil {
-			return nil, fmt.Errorf("failed to decode docker tags response: %w", decodeErr)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("failed to close docker tags response body: %w", closeErr)
-		}
-
 		tags = append(tags, payload.Results...)
 		next = payload.Next
 	}
@@ -164,13 +137,14 @@ func (d *docker) getDockerHubTags(repo string) ([]dockerHubTag, error) {
 	return tags, nil
 }
 
+// latestDockerTag returns the highest version-like tag when it is newer than
+// current, falling back to "latest" when no tag parses as a version.
 func latestDockerTag(current string, tags []dockerHubTag) (string, *time.Time) {
 	latestTag := current
 	latestTime := tagPublishedAt(current, tags)
 
-	currentVersion, currentErr := version.NewVersion(current)
 	var latestVersion *version.Version
-	if currentErr == nil {
+	if currentVersion, err := version.NewVersion(current); err == nil {
 		latestVersion = currentVersion
 	}
 
@@ -189,69 +163,67 @@ func latestDockerTag(current string, tags []dockerHubTag) (string, *time.Time) {
 	}
 
 	if latestVersion == nil {
-		for _, tag := range tags {
-			if tag.Name != "latest" {
-				continue
-			}
-			t := tag.LastUpdated
-			return tag.Name, &t
+		if published := tagPublishedAt("latest", tags); published != nil {
+			return "latest", published
 		}
-		return current, latestTime
 	}
-
-	if currentErr == nil && !latestVersion.GreaterThan(currentVersion) {
-		return current, latestTime
-	}
-
 	return latestTag, latestTime
 }
 
+// dockerHubRepoPath returns the Docker Hub repository path of repo, or an
+// error for images on other registries, whose tags cannot be listed.
 func dockerHubRepoPath(repo string) (string, error) {
-	parts := strings.Split(repo, "/")
-	if len(parts) == 0 {
-		return "", fmt.Errorf("invalid docker repository: %q", repo)
+	named, err := reference.ParseNormalizedNamed(repo)
+	if err != nil {
+		return "", fmt.Errorf("invalid docker repository %q: %w", repo, err)
 	}
-
-	first := parts[0]
-	if strings.Contains(first, ".") || strings.Contains(first, ":") || first == "localhost" {
-		if first != "docker.io" && first != "index.docker.io" && first != "registry-1.docker.io" {
-			return "", fmt.Errorf("docker registry %q is not supported for tag discovery", first)
-		}
-		repo = strings.Join(parts[1:], "/")
+	if domain := reference.Domain(named); domain != dockerHubDomain {
+		return "", fmt.Errorf("docker registry %q is not supported for tag discovery", domain)
 	}
-
-	if repo == "" {
-		return "", fmt.Errorf("invalid docker repository: %q", repo)
-	}
-
-	return repo, nil
+	return reference.Path(named), nil
 }
 
 func tagPublishedAt(name string, tags []dockerHubTag) *time.Time {
 	for _, tag := range tags {
-		if tag.Name != name {
-			continue
+		if tag.Name == name {
+			t := tag.LastUpdated
+			return &t
 		}
-		t := tag.LastUpdated
-		return &t
 	}
-
 	return nil
 }
 
-// parseImage parses the image returning the repository and tag.
-// It handles non-canonical URLs like `hashicorp/terraform`.
-func parseImage(imageURL string) (string, string) {
-	image := imageURL
-	tag := "latest"
-	if i := strings.LastIndex(imageURL, ":"); i > -1 {
-		image = imageURL[:i]
-		tag = imageURL[i+1:]
+// parseImage splits an image reference into repository and tag, defaulting the
+// tag to "latest". Docker Hub repositories keep their "library/" namespace.
+func parseImage(imageURL string) (repo, tag string, err error) {
+	named, err := reference.ParseNormalizedNamed(imageURL)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid docker image %q: %w", imageURL, err)
 	}
-
-	if strings.Count(imageURL, "/") == 0 {
-		image = "library/" + image
+	if _, ok := named.(reference.Digested); ok {
+		return "", "", fmt.Errorf("docker image %q: digests are not supported, use a tag", imageURL)
 	}
+	tagged := reference.TagNameOnly(named).(reference.Tagged)
 
-	return image, tag
+	repo = named.Name()
+	if reference.Domain(named) == dockerHubDomain {
+		repo = reference.Path(named)
+	}
+	tag = tagged.Tag()
+	if !dockerImagePattern.MatchString(repo) || !dockerImagePattern.MatchString(tag) {
+		return "", "", fmt.Errorf("invalid docker image %q", imageURL)
+	}
+	return repo, tag, nil
+}
+
+func dockerWrapperScript(repo, tag string) string {
+	tpl := os.Getenv("BIN_DOCKER_RUN_TEMPLATE")
+	if strings.TrimSpace(tpl) == "" {
+		tpl = defaultDockerRunTemplate
+	}
+	return fmt.Sprintf(tpl, repo, tag)
+}
+
+func getImageName(repo string) string {
+	return path.Base(repo) + dockerWrapperSuffix
 }

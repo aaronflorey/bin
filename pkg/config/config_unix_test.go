@@ -8,15 +8,11 @@ import (
 	"testing"
 )
 
-func TestEnsureUserLocalBinDirCreatesMissingDirectory(t *testing.T) {
+func TestPreferredDefaultPathCreatesMissingDirectory(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 
-	got, err := ensureUserLocalBinDir()
-	if err != nil {
-		t.Fatalf("ensureUserLocalBinDir: %v", err)
-	}
-
+	got := preferredDefaultPath()
 	want := filepath.Join(homeDir, ".local", "bin")
 	if got != want {
 		t.Fatalf("unexpected path: got %q, want %q", got, want)
