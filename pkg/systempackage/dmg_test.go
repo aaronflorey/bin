@@ -3,10 +3,12 @@ package systempackage
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,6 +31,12 @@ func fakeExec(exitCode int, capture func(string, []string)) func(string, ...stri
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
 		return
+	}
+	// A test that wants to see what the child received names a file to hold the
+	// standard input followed by the PAGER variable.
+	if record := os.Getenv("HELPER_RECORD_FILE"); record != "" {
+		stdin, _ := io.ReadAll(os.Stdin)
+		_ = os.WriteFile(record, append(stdin, []byte("PAGER="+os.Getenv("PAGER"))...), 0o600)
 	}
 	code, err := strconv.Atoi(os.Getenv("HELPER_EXIT_CODE"))
 	if err != nil {
@@ -378,5 +386,91 @@ func TestInstallDMGRejectsInvalidSourceBeforeCopyOrSigning(t *testing.T) {
 	}
 	if _, err := os.Stat(sentinel); err != nil {
 		t.Fatalf("existing target was changed: %v", err)
+	}
+}
+
+func TestInstallDMGAcceptsEmbeddedLicenseNonInteractively(t *testing.T) {
+	requireDMGFixturePlatform(t)
+	m := newTestManager(t)
+	record := filepath.Join(t.TempDir(), "attach-input")
+	var attachArgs []string
+	m.Exec = func(name string, args ...string) *exec.Cmd {
+		cmd := fakeExec(0, nil)(name, args...)
+		if name == "hdiutil" && args[0] == "attach" {
+			attachArgs = args
+			cmd.Env = append(cmd.Env, "HELPER_RECORD_FILE="+record)
+		}
+		return cmd
+	}
+
+	// The fake mount is empty, so the install stops after the attach.
+	_, err := m.InstallDMG("fixture.dmg", AppIdentity{}, true)
+	if err == nil || !strings.Contains(err.Error(), "did not contain an eligible top-level app bundle") {
+		t.Fatalf("InstallDMG() error = %v, want the empty image to be rejected after mounting", err)
+	}
+	for _, flag := range []string{"-nobrowse", "-readonly", "-mountpoint"} {
+		if !slices.Contains(attachArgs, flag) {
+			t.Errorf("hdiutil attach args %v lack %s", attachArgs, flag)
+		}
+	}
+	received, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("hdiutil attach did not run: %v", err)
+	}
+	if want := "Y\nPAGER=cat"; string(received) != want {
+		t.Errorf("hdiutil attach received stdin and PAGER %q, want %q: the license must be accepted on stdin without waiting on a pager", received, want)
+	}
+}
+
+func TestInstallAppBundleCopiesExtractedBundle(t *testing.T) {
+	requireDMGFixturePlatform(t)
+	m := newTestManager(t)
+	extracted := t.TempDir()
+	execDir := filepath.Join(extracted, "Tool.app", "Contents", "MacOS")
+	if err := os.MkdirAll(execDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(execDir, "Tool"), []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var commands []string
+	m.Exec = fakeExec(0, func(name string, args []string) {
+		commands = append(commands, name)
+		if name == "ditto" {
+			if err := os.MkdirAll(args[1], 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	app, err := m.InstallAppBundle(extracted, AppIdentity{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantExecutable := filepath.Join(m.ApplicationsDir, "Tool.app", "Contents", "MacOS", "Tool")
+	if app.BundleName != "Tool.app" || app.ExecutablePath != wantExecutable || app.Name() != "Tool" {
+		t.Fatalf("InstallAppBundle() = %+v, want Tool.app at %s", app, wantExecutable)
+	}
+	if slices.Contains(commands, "hdiutil") {
+		t.Fatalf("an extracted bundle must not be mounted: %v", commands)
+	}
+	if !slices.Contains(commands, "ditto") {
+		t.Fatalf("the bundle was not copied: %v", commands)
+	}
+}
+
+func TestUninstallRemovesAppArchiveBundle(t *testing.T) {
+	m := newTestManager(t)
+	bundlePath := filepath.Join(m.ApplicationsDir, "Tool.app")
+	if err := os.MkdirAll(bundlePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := m.Uninstall(Installed{Path: filepath.Join(bundlePath, "Contents", "MacOS", "Tool"), Type: TypeApp, AppBundle: "Tool.app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(bundlePath); !os.IsNotExist(err) {
+		t.Fatalf("app bundle still present: %v", err)
 	}
 }

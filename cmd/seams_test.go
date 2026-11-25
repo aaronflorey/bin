@@ -1,10 +1,6 @@
 package cmd
 
-import (
-	"testing"
-
-	"github.com/aaronflorey/bin/pkg/providers"
-)
+import "testing"
 
 // The prompt and process seams are package variables; each helper restores the
 // previous value when the test ends.
@@ -42,12 +38,4 @@ func holdLifecycleRegistry(t *testing.T) map[string]lifecycleStrategy {
 	previous := lifecycleRegistry
 	t.Cleanup(func() { lifecycleRegistry = previous })
 	return previous
-}
-
-// stubHistorylessProvider answers every source with a provider that has no
-// release history, so release lane discovery finds nothing.
-func stubHistorylessProvider(t *testing.T) {
-	t.Helper()
-	holdNewProvider(t)
-	newProvider = func(string, string) (providers.Provider, error) { return testFetchProvider{}, nil }
 }

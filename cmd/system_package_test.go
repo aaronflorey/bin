@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aaronflorey/bin/pkg/assets"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
 )
@@ -119,9 +120,9 @@ func TestInstallSystemPackageDMGTracksInstalledAppBundle(t *testing.T) {
 		RequestedAppBundle: "Paseo",
 		CompletionShell:    &shell,
 		FetchOpts: providers.FetchOpts{
-			SystemPackage: true,
-			PackageType:   "dmg",
-			PackageName:   "Paseo",
+			Kinds:       assets.SystemPackageKinds,
+			PackageType: "dmg",
+			PackageName: "Paseo",
 		},
 	})
 	if err != nil {
@@ -226,7 +227,7 @@ func TestInstallSystemPackageDMGReinstallUsesStoredBundleOverSibling(t *testing.
 	res, err := installSystemPackage(installParams{
 		URL: "https://example.test/spotify", Path: trackedPath, ConfigPath: trackedPath, Force: true,
 		LogicalName: "spotify", AppBundle: "Fastpotify.app",
-		FetchOpts: providers.FetchOpts{SystemPackage: true, PackageType: "dmg", PackageName: "spotify"},
+		FetchOpts: providers.FetchOpts{Kinds: assets.SystemPackageKinds, PackageType: "dmg", PackageName: "spotify"},
 	})
 	if err != nil {
 		t.Fatalf("reinstall error: %v", err)

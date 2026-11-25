@@ -222,7 +222,7 @@ func TestStoredSelectionDescriptorRepairsVersionedNightlyVariant(t *testing.T) {
 		t.Fatalf("input descriptor was mutated: %#v", original)
 	}
 
-	selected, err := NewFilter(&FilterOpts{NonInteractive: true, SystemPackage: true, PackageType: "dmg", SelectionIntent: repaired}).FilterAssets("t3code", []*Asset{
+	selected, err := NewFilter(&FilterOpts{NonInteractive: true, Kinds: SystemPackageKinds, PackageType: "dmg", SelectionIntent: repaired}).FilterAssets("t3code", []*Asset{
 		{Name: "T3-Code-0.0.46-nightly.20261011.2994-x64.dmg"},
 		{Name: "T3-Code-0.0.46-nightly.20261011.2994-arm64.dmg"},
 	})

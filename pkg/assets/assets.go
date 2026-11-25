@@ -111,11 +111,16 @@ type FilterOpts struct {
 	// updates do not prompt for the file again.
 	PackagePath string
 
-	// SystemPackage selects package-manager artifacts instead of binaries.
-	SystemPackage bool
+	// Kinds limits the candidates to these kinds of asset; empty allows every
+	// kind. A managed install is limited to the kind it was installed as.
+	Kinds []Kind
 
-	// PackageType restricts package-manager artifact selection to a specific
-	// type (deb, rpm, apk, flatpak, dmg).
+	// PreferSystemPackage ranks system packages and app bundles above
+	// binaries among equally compatible candidates.
+	PreferSystemPackage bool
+
+	// PackageType restricts system package candidates to a specific type
+	// (deb, rpm, apk, flatpak, dmg, app).
 	PackageType string
 
 	// NonInteractive disables all interactive prompts and fails when selection
@@ -188,7 +193,7 @@ func (f *Filter) FilterAssets(repoName string, as []*Asset) (result *FilteredAss
 	if len(assets) > 1 {
 		names := make([]string, 0, len(assets))
 		for _, asset := range assets {
-			names = append(names, asset.String())
+			names = append(names, Label(asset.String()))
 		}
 		choice, err := f.chooseMatch(names, nil)
 		if err != nil {
@@ -251,7 +256,7 @@ func (f *Filter) describeReleaseAssets(as []*Asset, intendedProduct string) []de
 	described := make([]describedReleaseAsset, 0, len(as))
 	for _, asset := range as {
 		// System packages were already matched to the requested type.
-		if f.opts.SystemPackage || isSupportedExt(asset.Name) {
+		if KindOf(asset.Name) != KindBinary || isSupportedExt(asset.Name) {
 			described = append(described, describedReleaseAsset{asset: asset, candidate: describeReleaseCandidate(asset, intendedProduct)})
 		}
 	}
@@ -301,6 +306,7 @@ func (f *Filter) resolveReleaseAssets(as []*Asset, intendedProduct string) ([]*A
 	request := releaseCandidateResolutionRequest{
 		Target:             host().target(),
 		PackagePreferences: installPackagePreferences,
+		KindPreferences:    kindRanking(f.opts.PreferSystemPackage),
 	}
 	if explicitSelection != "" {
 		request.ExplicitID = explicitSelection
@@ -611,7 +617,7 @@ func (f *Filter) ProcessReader(name string, contentLength int64, reader io.Reade
 		return nil, fmt.Errorf("sha256 mismatch: %w for %s: expected %s, got %s", ErrChecksumMismatch, name, archiveSHA, downloadSHA)
 	}
 
-	if f.opts.SystemPackage {
+	if KindOf(name) != KindBinary {
 		// The package manager reads the payload as downloaded, whatever its
 		// framing: an Alpine .apk is concatenated gzip members, not an archive.
 		file, err := os.Open(tempPath)

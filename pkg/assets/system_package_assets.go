@@ -12,26 +12,39 @@ import (
 // managers.
 var packageManagerAvailable = systempackage.ManagerAvailable
 
-// filterInstallableAssets keeps the assets that can be installed in the
-// requested mode. Operating-system and architecture compatibility is decided
-// later by release resolution.
+// filterInstallableAssets keeps the assets this install may use: every kind
+// opts allows, with system packages limited to the types whose package manager
+// is present. Operating-system and architecture compatibility is decided later
+// by release resolution.
 func filterInstallableAssets(opts *FilterOpts, as []*Asset) []*Asset {
 	installable := make([]*Asset, 0, len(as))
 	for _, asset := range as {
 		if isNonExecutableName(asset.Name) {
 			continue
 		}
-		if opts.SystemPackage {
-			packageType, ok := systempackage.DetectType(asset.Name)
-			if !ok || (opts.PackageType != "" && systempackage.NormalizeType(opts.PackageType) != packageType) || !packageManagerAvailable(packageType) {
-				continue
-			}
-		} else if looksLikePackageArtifact(asset.Name) {
+		kind, packageType, ok := classifyAsset(asset.Name)
+		if !ok || !opts.allowsKind(kind) {
+			continue
+		}
+		if kind != KindBinary && !opts.allowsPackage(packageType) {
 			continue
 		}
 		installable = append(installable, asset)
 	}
 	return installable
+}
+
+func (o *FilterOpts) allowsKind(kind Kind) bool {
+	return len(o.Kinds) == 0 || slices.Contains(o.Kinds, kind)
+}
+
+// allowsPackage reports whether a system package type may be installed: it
+// must match --package-type and its package manager must be available.
+func (o *FilterOpts) allowsPackage(packageType string) bool {
+	if o.PackageType != "" && systempackage.NormalizeType(o.PackageType) != packageType {
+		return false
+	}
+	return packageManagerAvailable(packageType)
 }
 
 // byproductKind says what a release byproduct accompanies an artifact as.

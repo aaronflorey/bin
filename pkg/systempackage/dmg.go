@@ -15,7 +15,7 @@ import (
 
 const appSuffix = ".app"
 
-// App is an app bundle installed from a DMG.
+// App is an app bundle installed from a DMG or an app archive.
 type App struct {
 	// BundleName is the bundle directory name, such as "Tool.app".
 	BundleName     string
@@ -27,7 +27,7 @@ func (a App) Name() string {
 	return TrimAppSuffix(a.BundleName)
 }
 
-// AppIdentity says which app bundle in a DMG to install. Sources are tried in
+// AppIdentity says which app bundle in a DMG or extracted archive to install. Sources are tried in
 // order: requested for this install, stored from a previous install, then the
 // legacy tracked name. With none, the image must hold exactly one bundle.
 type AppIdentity struct {
@@ -69,6 +69,10 @@ func bundleExecutableDir(bundlePath string) string {
 	return filepath.Join(bundlePath, "Contents", "MacOS")
 }
 
+// attachStdin answers the license agreement that some disk images embed:
+// hdiutil reads it from stdin and cancels the attach when nobody answers.
+const attachStdin = "Y\n"
+
 // InstallDMG copies the selected app bundle from a DMG into the applications
 // directory and offers to ad-hoc sign it when it is unsigned.
 func (m *Manager) InstallDMG(artifactPath string, identity AppIdentity, nonInteractive bool) (App, error) {
@@ -78,17 +82,33 @@ func (m *Manager) InstallDMG(artifactPath string, identity AppIdentity, nonInter
 	}
 	defer os.RemoveAll(mountPoint)
 
-	out, err := m.Exec("hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", mountPoint, artifactPath).CombinedOutput()
+	attach := m.Exec("hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", mountPoint, artifactPath)
+	attach.Stdin = strings.NewReader(attachStdin)
+	// Without a pager override, hdiutil pipes the license text through one.
+	attach.Env = append(attach.Environ(), "PAGER=cat")
+	out, err := attach.CombinedOutput()
 	if err != nil {
 		return App{}, fmt.Errorf("failed to mount dmg: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 	defer m.detach(mountPoint)
 
-	bundlePath, err := resolveBundle(mountPoint, identity)
+	return m.installBundle(mountPoint, identity, nonInteractive)
+}
+
+// InstallAppBundle copies the selected app bundle from a directory holding an
+// extracted app archive into the applications directory.
+func (m *Manager) InstallAppBundle(extractedRoot string, identity AppIdentity, nonInteractive bool) (App, error) {
+	return m.installBundle(extractedRoot, identity, nonInteractive)
+}
+
+// installBundle installs the app bundle that root holds, validating it before
+// any copy or signing side effect.
+func (m *Manager) installBundle(root string, identity AppIdentity, nonInteractive bool) (App, error) {
+	bundlePath, err := resolveBundle(root, identity)
 	if err != nil {
 		return App{}, err
 	}
-	sourceExecutable, err := m.resolveSourceExecutable(mountPoint, bundlePath)
+	sourceExecutable, err := m.resolveSourceExecutable(root, bundlePath)
 	if err != nil {
 		return App{}, err
 	}
@@ -99,7 +119,7 @@ func (m *Manager) InstallDMG(artifactPath string, identity AppIdentity, nonInter
 	if err != nil {
 		return App{}, fmt.Errorf("resolve app executable path: %w", err)
 	}
-	out, err = m.Exec("ditto", bundlePath, targetPath).CombinedOutput()
+	out, err := m.Exec("ditto", bundlePath, targetPath).CombinedOutput()
 	if err != nil {
 		return App{}, fmt.Errorf("failed to install app bundle %s: %v (%s)", bundleName, err, strings.TrimSpace(string(out)))
 	}
@@ -118,14 +138,14 @@ func (m *Manager) InstallDMG(artifactPath string, identity AppIdentity, nonInter
 func (m *Manager) resolveSourceExecutable(mountPoint, bundlePath string) (string, error) {
 	canonicalMount, err := filepath.EvalSymlinks(mountPoint)
 	if err != nil {
-		return "", fmt.Errorf("resolve dmg mount root: %w", err)
+		return "", fmt.Errorf("resolve app source root: %w", err)
 	}
 	canonicalBundle, err := filepath.EvalSymlinks(bundlePath)
 	if err != nil {
-		return "", fmt.Errorf("resolve dmg app bundle: %w", err)
+		return "", fmt.Errorf("resolve app bundle: %w", err)
 	}
 	if !pathWithin(canonicalMount, canonicalBundle) {
-		return "", fmt.Errorf("dmg app bundle %q escapes mount root", filepath.Base(bundlePath))
+		return "", fmt.Errorf("app bundle %q escapes its source root", filepath.Base(bundlePath))
 	}
 	executable, err := resolveAppBundleExecutable(canonicalBundle)
 	if err != nil {
@@ -202,7 +222,7 @@ func resolveBundle(root string, identity AppIdentity) (string, error) {
 	if wanted == "" {
 		switch len(candidates) {
 		case 0:
-			return "", errors.New("dmg did not contain an eligible top-level app bundle")
+			return "", errors.New("install source did not contain an eligible top-level app bundle")
 		case 1:
 			return candidates[0].path, nil
 		default:
@@ -210,7 +230,7 @@ func resolveBundle(root string, identity AppIdentity) (string, error) {
 			for i, candidate := range candidates {
 				names[i] = candidate.name
 			}
-			return "", fmt.Errorf("dmg contained multiple eligible app bundles (%s)", strings.Join(names, ", "))
+			return "", fmt.Errorf("install source contained multiple eligible app bundles (%s)", strings.Join(names, ", "))
 		}
 	}
 
@@ -219,17 +239,17 @@ func resolveBundle(root string, identity AppIdentity) (string, error) {
 			return candidate.path, nil
 		}
 	}
-	return "", fmt.Errorf("dmg did not contain %s app bundle %q", source, wanted)
+	return "", fmt.Errorf("install source did not contain %s app bundle %q", source, wanted)
 }
 
 func eligibleBundles(root string) ([]bundleCandidate, error) {
 	canonicalRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return nil, fmt.Errorf("resolve dmg mount root: %w", err)
+		return nil, fmt.Errorf("resolve app source root: %w", err)
 	}
 	entries, err := os.ReadDir(canonicalRoot)
 	if err != nil {
-		return nil, fmt.Errorf("read dmg mount root: %w", err)
+		return nil, fmt.Errorf("read app source root: %w", err)
 	}
 
 	candidates := make([]bundleCandidate, 0, len(entries))
@@ -240,10 +260,10 @@ func eligibleBundles(root string) ([]bundleCandidate, error) {
 		sourcePath := filepath.Join(root, entry.Name())
 		candidatePath, err := filepath.EvalSymlinks(sourcePath)
 		if err != nil {
-			return nil, fmt.Errorf("resolve dmg app bundle %q: %w", entry.Name(), err)
+			return nil, fmt.Errorf("resolve app bundle %q: %w", entry.Name(), err)
 		}
 		if !pathWithin(canonicalRoot, candidatePath) {
-			return nil, fmt.Errorf("dmg app bundle %q escapes mount root", entry.Name())
+			return nil, fmt.Errorf("app bundle %q escapes its source root", entry.Name())
 		}
 		identity, err := normalizedIdentity(entry.Name())
 		if err != nil {
@@ -265,7 +285,7 @@ func rejectCollidingIdentities(candidates []bundleCandidate) error {
 	byIdentity := make(map[string]string, len(candidates))
 	for _, candidate := range candidates {
 		if existing, ok := byIdentity[candidate.identity]; ok {
-			return fmt.Errorf("dmg contained colliding app bundle identities (%s, %s)", existing, candidate.name)
+			return fmt.Errorf("install source contained colliding app bundle identities (%s, %s)", existing, candidate.name)
 		}
 		byIdentity[candidate.identity] = candidate.name
 	}

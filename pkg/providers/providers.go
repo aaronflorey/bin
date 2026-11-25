@@ -41,6 +41,8 @@ type File struct {
 	Version          string
 	ReleaseTagPrefix string
 	PackagePath      string
+	// Kind says how the fetched file installs. The zero value is a binary.
+	Kind assets.Kind
 	// SourceAsset is the raw outer release asset name. PackagePath, when set,
 	// remains the selected inner archive entry.
 	SourceAsset string
@@ -90,7 +92,8 @@ type FetchOpts struct {
 	AutoSelect               string
 	PackageName              string
 	PackagePath              string
-	SystemPackage            bool
+	Kinds                    []assets.Kind
+	PreferSystemPackage      bool
 	PackageType              string
 	SkipPathCheck            bool
 	Version                  string
@@ -109,7 +112,8 @@ func (o *FetchOpts) FilterOpts() *assets.FilterOpts {
 		PackagePath:              o.PackagePath,
 		SkipPathCheck:            o.SkipPathCheck,
 		PackageName:              o.PackageName,
-		SystemPackage:            o.SystemPackage,
+		Kinds:                    o.Kinds,
+		PreferSystemPackage:      o.PreferSystemPackage,
 		PackageType:              o.PackageType,
 		NonInteractive:           o.NonInteractive,
 		SelectionIntent:          o.SelectionIntent,

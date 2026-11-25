@@ -55,9 +55,15 @@ func TestInstallNewPackageFromSameSource(t *testing.T) {
 			secondPath := filepath.Join(dir, "other")
 			if systemPackage {
 				secondPath = filepath.Join(dir, "Other.app", "Contents", "MacOS", "Other")
+				newProvider = func(string, string) (providers.Provider, error) {
+					return testFetchProvider{file: &providers.File{
+						Data: strings.NewReader("dmg"), Name: "Other.dmg", SourceAsset: "Other.dmg", Kind: assets.KindSystemPackage, Version: "1.0.0",
+					}}, nil
+				}
 				strategy := lifecycleRegistry[config.InstallModeSystemPackage]
 				strategy.install = func(opts installParams) (*installResult, error) {
-					if !opts.FetchOpts.SystemPackage || opts.FetchOpts.PackageType != "dmg" || opts.Force || opts.ConfigPath != "" || opts.Path != "" {
+					defer opts.fetched.file.Close()
+					if opts.fetched == nil || opts.fetched.file.Kind != assets.KindSystemPackage || opts.FetchOpts.PackageType != "dmg" || opts.Force || opts.ConfigPath != "" || opts.Path != "" {
 						t.Fatalf("new package reused existing install options: %+v", opts)
 					}
 					if opts.FetchOpts.PackagePath != "" || opts.FetchOpts.SelectionIntent != nil || opts.RequestedAppBundle != "other" {
@@ -161,106 +167,138 @@ func TestInstallRejectsUnknownPackageType(t *testing.T) {
 	}
 }
 
-func TestInstallFallsBackFromBinaryToSystemPackageOnCompatibilityError(t *testing.T) {
-	setupTestConfig(t)
-	stubHistorylessProvider(t)
-	root := newInstallCmd()
+// recordingProvider answers every fetch with file (or fetchErr) and records the
+// options of each fetch.
+type recordingProvider struct {
+	file     *providers.File
+	fetchErr error
+	fetches  *[]providers.FetchOpts
+}
 
-	originalRegistry := holdLifecycleRegistry(t)
+func (p recordingProvider) Fetch(opts *providers.FetchOpts) (*providers.File, error) {
+	*p.fetches = append(*p.fetches, *opts)
+	return p.file, p.fetchErr
+}
+func (p recordingProvider) GetLatestVersion() (*providers.ReleaseInfo, error) { return nil, nil }
+func (p recordingProvider) Cleanup(*providers.CleanupOpts) error              { return nil }
+func (p recordingProvider) GetID() string                                     { return "github" }
 
-	var attempts []string
-	lifecycleRegistry = map[string]lifecycleStrategy{
-		config.InstallModeBinary: {
-			install: func(opts installParams) (*installResult, error) {
-				attempts = append(attempts, config.InstallModeBinary)
-				return nil, fmt.Errorf("%w: binary mismatch", assets.ErrNoCompatibleFiles)
-			},
-			applyRequestFetch: originalRegistry[config.InstallModeBinary].applyRequestFetch,
-		},
-		config.InstallModeSystemPackage: {
-			install: func(opts installParams) (*installResult, error) {
-				attempts = append(attempts, config.InstallModeSystemPackage)
-				if !opts.FetchOpts.SystemPackage {
-					t.Fatal("expected system-package fetch flag")
-				}
-				return &installResult{Name: "tool", Version: "1.0.0", Path: "/Applications/Tool.app/Contents/MacOS/Tool"}, nil
-			},
-			applyRequestFetch: originalRegistry[config.InstallModeSystemPackage].applyRequestFetch,
-		},
+// stubLifecycles replaces both lifecycles and records which ones ran.
+func stubLifecycles(t *testing.T) *[]string {
+	t.Helper()
+	holdLifecycleRegistry(t)
+	var ran []string
+	lifecycleRegistry = map[string]lifecycleStrategy{}
+	for _, mode := range []string{config.InstallModeBinary, config.InstallModeSystemPackage} {
+		lifecycleRegistry[mode] = lifecycleStrategy{install: func(opts installParams) (*installResult, error) {
+			ran = append(ran, mode)
+			return &installResult{Name: "tool", Version: "1.0.0", Path: opts.Path}, nil
+		}}
 	}
+	return &ran
+}
 
-	if err := root.installTarget(root.cmd, installTarget{url: "github.com/acme/tool", path: "Tool"}); err != nil {
-		t.Fatalf("unexpected install error: %v", err)
-	}
-	if !slices.Equal(attempts, []string{config.InstallModeBinary, config.InstallModeSystemPackage}) {
-		t.Fatalf("unexpected install attempts: %v", attempts)
+func TestInstallSelectsOneCandidateAndRunsItsKindLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		file       *providers.File
+		prefer     bool
+		strict     bool
+		path       string
+		wantMode   string
+		wantKinds  []assets.Kind
+		wantPath   bool
+		wantPrefer bool
+	}{
+		{name: "binary", file: &providers.File{Name: "tool", Kind: assets.KindBinary}, wantMode: config.InstallModeBinary, wantPath: true},
+		{name: "unclassified provider file is a binary", file: &providers.File{Name: "tool"}, wantMode: config.InstallModeBinary, wantPath: true},
+		{name: "system package", file: &providers.File{Name: "Tool.dmg", Kind: assets.KindSystemPackage}, wantMode: config.InstallModeSystemPackage},
+		{name: "app bundle", file: &providers.File{Name: "Tool.app.tar.gz", Kind: assets.KindAppBundle}, wantMode: config.InstallModeSystemPackage},
+		{name: "preference reaches selection", file: &providers.File{Name: "Tool.dmg", Kind: assets.KindSystemPackage}, prefer: true, wantPrefer: true, wantMode: config.InstallModeSystemPackage},
+		{name: "strict system package", file: &providers.File{Name: "Tool.dmg", Kind: assets.KindSystemPackage}, strict: true, wantKinds: assets.SystemPackageKinds, wantMode: config.InstallModeSystemPackage},
+		{name: "explicit path is binary only", file: &providers.File{Name: "tool"}, path: "./tool", wantKinds: []assets.Kind{assets.KindBinary}, wantMode: config.InstallModeBinary, wantPath: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupTestConfig(t)
+			holdNewProvider(t)
+			var fetches []providers.FetchOpts
+			tc.file.Data = strings.NewReader("")
+			tc.file.Version = "1.0.0"
+			newProvider = func(string, string) (providers.Provider, error) {
+				return recordingProvider{file: tc.file, fetches: &fetches}, nil
+			}
+			ran := stubLifecycles(t)
+			var gotParams installParams
+			for mode, strategy := range lifecycleRegistry {
+				install := strategy.install
+				lifecycleRegistry[mode] = lifecycleStrategy{install: func(opts installParams) (*installResult, error) {
+					gotParams = opts
+					return install(opts)
+				}}
+			}
+
+			root := newInstallCmd()
+			root.opts.preferSystemPackage, root.opts.systemPackage = tc.prefer, tc.strict
+			if err := root.installNew(installRequest{
+				target:       installTarget{url: "github.com/acme/tool", path: tc.path},
+				resolved:     &resolvedFetchRequest{url: "github.com/acme/tool", fetchOpts: providers.FetchOpts{Kinds: tc.wantKinds, PreferSystemPackage: tc.prefer}},
+				resolvedPath: "/install",
+			}); err != nil {
+				t.Fatalf("installNew() error = %v", err)
+			}
+			if !slices.Equal(*ran, []string{tc.wantMode}) {
+				t.Fatalf("lifecycles run = %v, want only %s", *ran, tc.wantMode)
+			}
+			if len(fetches) != 1 {
+				t.Fatalf("release fetched %d times, want one selection pass", len(fetches))
+			}
+			if fetches[0].PreferSystemPackage != tc.wantPrefer || !slices.Equal(fetches[0].Kinds, tc.wantKinds) {
+				t.Fatalf("fetch options kinds=%v prefer=%t, want kinds=%v prefer=%t", fetches[0].Kinds, fetches[0].PreferSystemPackage, tc.wantKinds, tc.wantPrefer)
+			}
+			if gotParams.fetched == nil || gotParams.fetched.file != tc.file {
+				t.Fatal("the lifecycle must install the release the selection pass fetched")
+			}
+			if hasPath := gotParams.Path != ""; hasPath != tc.wantPath || gotParams.ResolvePath != tc.wantPath {
+				t.Fatalf("path=%q resolve=%t, want a destination only for binaries", gotParams.Path, gotParams.ResolvePath)
+			}
+		})
 	}
 }
 
-func TestInstallPrefersSystemPackageWhenRequested(t *testing.T) {
+func TestInstallDoesNotRetryInAnotherModeOnCompatibilityError(t *testing.T) {
 	setupTestConfig(t)
-	stubHistorylessProvider(t)
-	root := newInstallCmd()
-	root.opts.preferSystemPackage = true
-	root.opts.packageType = "DMG"
-
-	originalRegistry := holdLifecycleRegistry(t)
-
-	var attempts []string
-	lifecycleRegistry = map[string]lifecycleStrategy{
-		config.InstallModeBinary: {
-			install: func(opts installParams) (*installResult, error) {
-				attempts = append(attempts, config.InstallModeBinary)
-				return &installResult{Name: "tool", Version: "1.0.0", Path: opts.Path}, nil
-			},
-			applyRequestFetch: originalRegistry[config.InstallModeBinary].applyRequestFetch,
-		},
-		config.InstallModeSystemPackage: {
-			install: func(opts installParams) (*installResult, error) {
-				attempts = append(attempts, config.InstallModeSystemPackage)
-				if opts.FetchOpts.PackageType != "dmg" {
-					t.Fatalf("expected normalized package type, got %q", opts.FetchOpts.PackageType)
-				}
-				return &installResult{Name: "Tool", Version: "1.0.0", Path: "/Applications/Tool.app/Contents/MacOS/Tool"}, nil
-			},
-			applyRequestFetch: originalRegistry[config.InstallModeSystemPackage].applyRequestFetch,
-		},
+	holdNewProvider(t)
+	var fetches []providers.FetchOpts
+	newProvider = func(string, string) (providers.Provider, error) {
+		return recordingProvider{fetchErr: fmt.Errorf("%w: nothing for this host", assets.ErrNoCompatibleFiles), fetches: &fetches}, nil
 	}
+	ran := stubLifecycles(t)
 
-	if err := root.installTarget(root.cmd, installTarget{url: "github.com/acme/tool", path: "Tool"}); err != nil {
-		t.Fatalf("unexpected install error: %v", err)
+	err := newInstallCmd().installTarget(newInstallCmd().cmd, installTarget{url: "github.com/acme/tool", path: "Tool"})
+	if !errors.Is(err, assets.ErrNoCompatibleFiles) {
+		t.Fatalf("error = %v, want the compatibility error", err)
 	}
-	if !slices.Equal(attempts, []string{config.InstallModeSystemPackage}) {
-		t.Fatalf("unexpected install attempts: %v", attempts)
+	if len(fetches) != 1 || len(*ran) != 0 {
+		t.Fatalf("fetches = %d, lifecycles run = %v; a failed selection must not be retried in another mode", len(fetches), *ran)
 	}
 }
 
-func TestInstallDoesNotFallbackOnNonCompatibilityError(t *testing.T) {
+func TestInstallReturnsLifecycleErrors(t *testing.T) {
 	setupTestConfig(t)
-	stubHistorylessProvider(t)
-	root := newInstallCmd()
-
-	originalRegistry := holdLifecycleRegistry(t)
-
-	attempts := 0
+	holdNewProvider(t)
+	var fetches []providers.FetchOpts
+	newProvider = func(string, string) (providers.Provider, error) {
+		return recordingProvider{file: &providers.File{Data: strings.NewReader(""), Name: "tool", Version: "1.0.0"}, fetches: &fetches}, nil
+	}
+	holdLifecycleRegistry(t)
 	fatalErr := errors.New("boom")
 	lifecycleRegistry = map[string]lifecycleStrategy{
-		config.InstallModeBinary: {
-			install: func(opts installParams) (*installResult, error) {
-				attempts++
-				return nil, fatalErr
-			},
-			applyRequestFetch: originalRegistry[config.InstallModeBinary].applyRequestFetch,
-		},
-		config.InstallModeSystemPackage: originalRegistry[config.InstallModeSystemPackage],
+		config.InstallModeBinary: {install: func(installParams) (*installResult, error) { return nil, fatalErr }},
 	}
 
-	err := root.installTarget(root.cmd, installTarget{url: "github.com/acme/tool", path: "Tool"})
+	err := newInstallCmd().installTarget(newInstallCmd().cmd, installTarget{url: "github.com/acme/tool", path: "Tool"})
 	if !errors.Is(err, fatalErr) {
 		t.Fatalf("expected fatal error, got %v", err)
-	}
-	if attempts != 1 {
-		t.Fatalf("expected one install attempt, got %d", attempts)
 	}
 }
 
@@ -276,7 +314,7 @@ func TestInstallIgnoresReleaseLaneDiscoveryWhenHistoryUnsupported(t *testing.T) 
 	}()
 
 	newProvider = func(string, string) (providers.Provider, error) {
-		return testFetchProvider{}, nil
+		return testFetchProvider{file: &providers.File{Data: strings.NewReader(""), Name: "tool", Version: "1.0.0"}}, nil
 	}
 
 	attempts := 0
@@ -286,7 +324,6 @@ func TestInstallIgnoresReleaseLaneDiscoveryWhenHistoryUnsupported(t *testing.T) 
 				attempts++
 				return &installResult{Name: "tool", Version: "1.0.0", Path: opts.Path}, nil
 			},
-			applyRequestFetch: originalRegistry[config.InstallModeBinary].applyRequestFetch,
 		},
 		config.InstallModeSystemPackage: originalRegistry[config.InstallModeSystemPackage],
 	}
@@ -401,8 +438,12 @@ func TestInstallExistingManagedBinaryReleaseLanePrecedence(t *testing.T) {
 			if got.PackagePath != "nested/tool" {
 				t.Fatalf("stored package path was not preserved: %q", got.PackagePath)
 			}
-			if got.SystemPackage != tt.wantSystemPack {
-				t.Fatalf("unexpected system-package fetch flag: got %t, want %t", got.SystemPackage, tt.wantSystemPack)
+			wantKinds := []assets.Kind{assets.KindBinary}
+			if tt.wantSystemPack {
+				wantKinds = []assets.Kind{assets.KindSystemPackage}
+			}
+			if !slices.Equal(got.Kinds, wantKinds) {
+				t.Fatalf("unexpected fetch kinds: got %v, want %v", got.Kinds, wantKinds)
 			}
 			if tt.wantSystemPack && got.PackageType != tt.packageType {
 				t.Fatalf("stored package type was not preserved: got %q, want %q", got.PackageType, tt.packageType)

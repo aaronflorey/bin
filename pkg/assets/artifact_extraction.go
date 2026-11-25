@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -199,7 +200,13 @@ type archiveEntry struct {
 	name    string
 	dir     bool
 	regular bool
-	body    io.Reader
+	// mode carries the permission bits and file type of the member.
+	mode fs.FileMode
+	// linkTarget is where a symbolic link points. hardLink marks a tar hard
+	// link, whose body is empty and whose target is another member.
+	linkTarget string
+	hardLink   bool
+	body       io.Reader
 }
 
 func walkTar(r io.Reader, visit func(archiveEntry) error) error {
@@ -213,7 +220,14 @@ func walkTar(r io.Reader, visit func(archiveEntry) error) error {
 			return err
 		}
 		info := header.FileInfo()
-		if err := visit(archiveEntry{name: header.Name, dir: info.IsDir(), regular: info.Mode().IsRegular(), body: tr}); err != nil {
+		entry := archiveEntry{name: header.Name, dir: info.IsDir(), regular: info.Mode().IsRegular(), mode: info.Mode(), body: tr}
+		switch header.Typeflag {
+		case tar.TypeSymlink:
+			entry.linkTarget = header.Linkname
+		case tar.TypeLink:
+			entry.hardLink = true
+		}
+		if err := visit(entry); err != nil {
 			return err
 		}
 	}
@@ -233,7 +247,7 @@ func walkZip(r io.Reader, visit func(archiveEntry) error) error {
 			return err
 		}
 		mode := header.Mode()
-		if err := visit(archiveEntry{name: header.Name, dir: mode.IsDir(), regular: mode.IsRegular(), body: zr}); err != nil {
+		if err := visit(archiveEntry{name: header.Name, dir: mode.IsDir(), regular: mode.IsRegular(), mode: mode, body: zr}); err != nil {
 			return err
 		}
 	}

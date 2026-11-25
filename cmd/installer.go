@@ -69,6 +69,36 @@ type installParams struct {
 	// CompletionShell is the optional automatic completion shell selection. A
 	// non-nil empty value explicitly disables future automatic refresh.
 	CompletionShell *string
+
+	// fetched is the release a new install already selected and downloaded; the
+	// lifecycle of its kind installs it instead of fetching again.
+	fetched *fetchedRelease
+}
+
+// fetchedRelease is the single selection pass of a new install: the provider
+// and the downloaded candidate it ranked best among every kind.
+type fetchedRelease struct {
+	provider providers.Provider
+	file     *providers.File
+}
+
+// release returns the prefetched release, or fetches one with fetchOpts.
+func (opts installParams) release(fetchOpts providers.FetchOpts) (providers.Provider, *providers.File, error) {
+	if opts.fetched != nil {
+		return opts.fetched.provider, opts.fetched.file, nil
+	}
+	return fetchBinary(opts.URL, opts.Provider, fetchOpts, opts.AllowProviderFallback)
+}
+
+// binaryFetchRequest returns opts.FetchOpts extended with the automatic
+// completion request of a binary install to destination, and the command that
+// request names.
+func binaryFetchRequest(opts installParams, destination string, existing *config.Binary) (providers.FetchOpts, string) {
+	fetchOpts := opts.FetchOpts
+	var command string
+	fetchOpts.BundledCompletionShell, command = automaticCompletionFetchRequest(opts, destination, existing)
+	fetchOpts.BundledCompletionCommand = command
+	return fetchOpts, command
 }
 
 type installResult struct {
@@ -86,12 +116,9 @@ func installBinary(opts installParams) (result *installResult, err error) {
 	if opts.ConfigPath != "" {
 		destination = config.ExpandStoredPath(opts.Path)
 	}
-	fetchOpts := opts.FetchOpts
-	var automaticCommand string
-	fetchOpts.BundledCompletionShell, automaticCommand = automaticCompletionFetchRequest(opts, destination, existing)
-	fetchOpts.BundledCompletionCommand = automaticCommand
+	fetchOpts, automaticCommand := binaryFetchRequest(opts, destination, existing)
 
-	p, pResult, err := fetchBinary(opts.URL, opts.Provider, fetchOpts, opts.AllowProviderFallback)
+	p, pResult, err := opts.release(fetchOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +250,7 @@ func fetchBinary(url, forcedProvider string, fetchOpts providers.FetchOpts, allo
 		return nil, nil, err
 	}
 	log.Debugf("Using provider '%s' for '%s'", p.GetID(), url)
-	log.Debugf("Fetch options for %q: version=%q all=%t system-package=%t package-type=%q package-name=%q package-path=%q", url, fetchOpts.Version, fetchOpts.All, fetchOpts.SystemPackage, fetchOpts.PackageType, fetchOpts.PackageName, fetchOpts.PackagePath)
+	log.Debugf("Fetch options for %q: version=%q all=%t kinds=%v package-type=%q package-name=%q package-path=%q", url, fetchOpts.Version, fetchOpts.All, fetchOpts.Kinds, fetchOpts.PackageType, fetchOpts.PackageName, fetchOpts.PackagePath)
 
 	pResult, err := p.Fetch(&fetchOpts)
 	if err == nil {

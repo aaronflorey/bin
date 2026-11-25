@@ -147,6 +147,7 @@ func fetchReleaseAsset(opts *FetchOpts, rel releaseFetch) (*File, error) {
 	return &File{
 		Data:                  outFile.Source,
 		Name:                  outFile.Name,
+		Kind:                  assets.KindOf(gf.Name),
 		Version:               rel.version,
 		ReleaseTagPrefix:      fetchedReleaseTagPrefix(rel.version, opts.ReleaseTagPrefix),
 		PackagePath:           outFile.PackagePath,

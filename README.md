@@ -181,14 +181,17 @@ bin import < bins.json
 
 ### System package installs
 
-`bin install` can prefer or require release assets that are meant for the local package manager or platform installer.
+`bin install` ranks direct binaries, system packages and app bundles from a release in a single pass. A compatible direct binary wins by default; the flags below prefer or require the assets that are meant for the local package manager or platform installer.
 
 ```shell
 # Require a system package artifact
 bin install --system-package github.com/getpaseo/paseo Paseo
 
-# Prefer a system package first, then fall back to a direct binary
+# Rank system packages and app bundles above direct binaries
 bin install --prefer-system-package github.com/getpaseo/paseo Paseo
+
+# See every compatible candidate, labelled with its kind
+bin install --all github.com/yjid/kensaku
 
 # Restrict system package selection to a specific artifact type
 bin install --prefer-system-package --package-type dmg github.com/getpaseo/paseo Paseo
@@ -197,17 +200,17 @@ bin install --prefer-system-package --package-type dmg github.com/getpaseo/paseo
 Supported system package types today are:
 
 - Linux: `deb`, `rpm`, `apk`, `flatpak`
-- macOS: `dmg`
+- macOS: `dmg`, and `app` (a `*.app.tar.gz`, `*.app.tgz` or `*.app.zip` archive holding one `.app` bundle)
 
-On macOS, `.dmg` installs are app-focused rather than binary-focused. `bin` mounts the image, copies the single `.app` bundle into `/Applications`, stores the installed app bundle name in config, and then uses that metadata so `update`, `ensure`, and `remove` continue to work.
+On macOS, `.dmg` and app archive installs are app-focused rather than binary-focused. `bin` mounts the image (accepting an embedded license agreement) or unpacks the archive, copies the single `.app` bundle into `/Applications`, stores the installed app bundle name in config, and then uses that metadata so `update`, `ensure`, and `remove` continue to work. These updates only consider assets of the installed kind.
 
-If a macOS GUI app release publishes a `.dmg`, install it in system-package mode instead of binary mode. For example:
+When a macOS release publishes both a CLI binary and a `.dmg` or app archive, the binary is chosen unless you pass `--prefer-system-package` or `--system-package`; then a `.dmg` is chosen over an app archive. For example:
 
 ```shell
 bin install --system-package --package-type dmg github.com/getpaseo/paseo Paseo
 ```
 
-Binary mode intentionally rejects Windows-only installers such as `.exe` on non-Windows platforms, so `.exe` assets are not a macOS fallback.
+Windows-only installers such as `.exe` are never candidates on non-Windows platforms, so they are not a macOS fallback. If the best candidate fails to install, `bin` reports the error instead of retrying another kind; use `--select` or the flags above to choose another one.
 
 To install another package from a source you already manage, add `--new`.
 For example, keep the imgopter CLI and also install its macOS app:

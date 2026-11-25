@@ -119,10 +119,10 @@ type Binary struct {
 	Provider    string `json:"provider"`
 	InstallMode string `json:"install_mode,omitempty"`
 	// PackageType stores the selected package artifact type for system-package
-	// installs (deb, rpm, apk, flatpak, dmg).
+	// installs (deb, rpm, apk, flatpak, dmg, app).
 	PackageType string `json:"package_type,omitempty"`
-	// AppBundle stores the installed macOS app bundle name for dmg-backed app
-	// installs so lifecycle commands can verify and remove the app correctly.
+	// AppBundle stores the installed macOS app bundle name for dmg and app
+	// archive installs so lifecycle commands can verify and remove the app correctly.
 	AppBundle string `json:"app_bundle,omitempty"`
 	// if file is installed from a package format (zip, tar, etc) store
 	// the package path in config so we don't ask the user to select

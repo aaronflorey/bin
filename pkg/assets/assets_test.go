@@ -1286,7 +1286,7 @@ func TestFilterAssetsSelectsCompatibleSystemPackageWhenEnabled(t *testing.T) {
 	useHost(t, testLinuxAMD)
 	usePackageManagers(t, "deb")
 
-	f := NewFilter(&FilterOpts{SystemPackage: true, PackageType: "deb", NonInteractive: true})
+	f := NewFilter(&FilterOpts{Kinds: SystemPackageKinds, PackageType: "deb", NonInteractive: true})
 	result, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64.deb", URL: "https://example.test/tool-linux-amd64.deb"},
 		{Name: "tool-linux-amd64.tar.gz", URL: "https://example.test/tool-linux-amd64.tar.gz"},
@@ -1303,7 +1303,7 @@ func TestFilterAssetsFailsWhenRequiredSystemPackageUnavailable(t *testing.T) {
 	useHost(t, testLinuxAMD)
 	usePackageManagers(t)
 
-	f := NewFilter(&FilterOpts{SystemPackage: true, PackageType: "deb", NonInteractive: true})
+	f := NewFilter(&FilterOpts{Kinds: SystemPackageKinds, PackageType: "deb", NonInteractive: true})
 	_, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64.deb", URL: "https://example.test/tool-linux-amd64.deb"},
 	})
@@ -1319,7 +1319,7 @@ func TestFilterAssetsSelectsCompatibleDMGOnMacOS(t *testing.T) {
 	useHost(t, testDarwinARM)
 	usePackageManagers(t, "dmg")
 
-	f := NewFilter(&FilterOpts{SystemPackage: true, PackageType: "dmg", NonInteractive: true})
+	f := NewFilter(&FilterOpts{Kinds: SystemPackageKinds, PackageType: "dmg", NonInteractive: true})
 	result, err := f.FilterAssets("paseo", []*Asset{
 		{Name: "Paseo-0.1.64-arm64.dmg", URL: "https://example.test/Paseo-0.1.64-arm64.dmg"},
 		{Name: "Paseo-Setup-0.1.64-arm64.exe", URL: "https://example.test/Paseo-Setup-0.1.64-arm64.exe"},
@@ -1336,7 +1336,7 @@ func TestFilterAssetsSelectsCompatibleDMGOnMacOS(t *testing.T) {
 func TestFilterAssetsRejectsWrongPlatformExeInBinaryMode(t *testing.T) {
 	useHost(t, testDarwinARM)
 
-	f := NewFilter(&FilterOpts{NonInteractive: true})
+	f := NewFilter(&FilterOpts{Kinds: []Kind{KindBinary}, NonInteractive: true})
 	_, err := f.FilterAssets("paseo", []*Asset{
 		{Name: "Paseo-Setup-0.1.104-arm64.exe", URL: "https://example.test/Paseo-Setup-0.1.104-arm64.exe"},
 		{Name: "Paseo-0.1.104-arm64.dmg", URL: "https://example.test/Paseo-0.1.104-arm64.dmg"},
@@ -1352,7 +1352,7 @@ func TestFilterAssetsRejectsWrongPlatformExeInBinaryMode(t *testing.T) {
 func TestFilterAssetsRejectsMetadataOnlyCandidatesInBinaryMode(t *testing.T) {
 	useHost(t, testLinuxAMD)
 
-	f := NewFilter(&FilterOpts{NonInteractive: true})
+	f := NewFilter(&FilterOpts{Kinds: []Kind{KindBinary}, NonInteractive: true})
 	_, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-linux-amd64.tar.gz.sha256", URL: "https://example.test/tool-linux-amd64.tar.gz.sha256"},
 		{Name: "tool-linux-amd64.tar.gz.sig", URL: "https://example.test/tool-linux-amd64.tar.gz.sig"},
@@ -1370,7 +1370,7 @@ func TestFilterAssetsRejectsMetadataOnlyCandidatesInBinaryMode(t *testing.T) {
 func TestFilterAssetsRejectsPackageOnlyCandidatesInBinaryMode(t *testing.T) {
 	useHost(t, testDarwinARM)
 
-	f := NewFilter(&FilterOpts{NonInteractive: true})
+	f := NewFilter(&FilterOpts{Kinds: []Kind{KindBinary}, NonInteractive: true})
 	_, err := f.FilterAssets("tool", []*Asset{
 		{Name: "tool-darwin-arm64.dmg", URL: "https://example.test/tool-darwin-arm64.dmg"},
 		{Name: "tool-linux-amd64.msi", URL: "https://example.test/tool-linux-amd64.msi"},
@@ -1389,7 +1389,7 @@ func TestFilterAssetsUsesNormalizedAssetNameOnlyForCompatibility(t *testing.T) {
 	useHost(t, testDarwinARM)
 
 	t.Run("url and display metadata do not override asset name", func(t *testing.T) {
-		f := NewFilter(&FilterOpts{NonInteractive: true})
+		f := NewFilter(&FilterOpts{Kinds: []Kind{KindBinary}, NonInteractive: true})
 		result, err := f.FilterAssets("paseo", []*Asset{
 			{
 				Name:        "tool.tar.gz",
@@ -1436,7 +1436,7 @@ func TestFilterAssetsUsesNormalizedAssetNameOnlyForCompatibility(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := NewFilter(&FilterOpts{NonInteractive: true})
+			f := NewFilter(&FilterOpts{Kinds: []Kind{KindBinary}, NonInteractive: true})
 			_, err := f.FilterAssets("paseo", []*Asset{
 				tc.asset,
 				{Name: "Paseo-0.1.104-arm64.dmg", URL: "https://example.test/Paseo-0.1.104-arm64.dmg"},
@@ -1575,7 +1575,7 @@ func TestLooksLikeManPageExt(t *testing.T) {
 // installableInBinaryMode runs the checks a release asset passes before
 // binary-mode selection describes it.
 func installableInBinaryMode(name string) bool {
-	return len(filterInstallableAssets(&FilterOpts{}, []*Asset{{Name: name}})) == 1 && isSupportedExt(name)
+	return len(filterInstallableAssets(&FilterOpts{Kinds: []Kind{KindBinary}}, []*Asset{{Name: name}})) == 1 && isSupportedExt(name)
 }
 
 func TestBinaryModeAssetExtensions(t *testing.T) {

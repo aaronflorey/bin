@@ -30,13 +30,20 @@ type packageType struct {
 	install, uninstall []string
 	// owner is the command prefix that takes an installed file's path and
 	// prints the package that owns it; parseOwner extracts the identifier.
-	// Types without one (flatpak, dmg) resolve their own identifier.
+	// Types without one (flatpak, dmg, app) resolve their own identifier.
 	owner      []string
 	parseOwner func(output string) string
+	// bundle marks a type whose install copies a macOS app bundle into the
+	// applications directory instead of running a package manager.
+	bundle bool
 }
 
 // TypeDMG is the macOS disk image type, which has its own install flow.
 const TypeDMG = "dmg"
+
+// TypeApp is an archive holding a macOS app bundle ("tool.app.tar.gz"). It is
+// installed like the bundle of a disk image.
+const TypeApp = "app"
 
 const typeFlatpak = "flatpak"
 
@@ -57,7 +64,8 @@ var packageTypes = map[string]packageType{
 			owner, _, _ = strings.Cut(strings.TrimSpace(owner), ",")
 			return owner
 		}},
-	TypeDMG: {suffixes: []string{".dmg"}, os: "darwin", tool: "hdiutil"},
+	TypeDMG: {suffixes: []string{".dmg"}, os: "darwin", tool: "hdiutil", bundle: true},
+	TypeApp: {suffixes: []string{".app.tar.gz", ".app.tgz", ".app.zip"}, os: "darwin", tool: "ditto", bundle: true},
 	typeFlatpak: {suffixes: []string{".flatpak", ".flatpack"}, aliases: []string{"flatpack"}, os: "linux", tool: "flatpak",
 		install:   []string{"flatpak", "install", "--noninteractive", "-y"},
 		uninstall: []string{"flatpak", "uninstall", "--noninteractive", "-y"}},
@@ -134,6 +142,13 @@ func ManagerAvailable(packageType string) bool {
 	}
 	_, err := LookPath(info.tool)
 	return err == nil
+}
+
+// IsBundleType reports whether packageType installs a macOS app bundle into the
+// applications directory.
+func IsBundleType(packageType string) bool {
+	info, _ := lookupType(packageType)
+	return info.bundle
 }
 
 // IsKnownType reports whether packageType names an installable package type.

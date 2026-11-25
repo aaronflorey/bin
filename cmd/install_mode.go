@@ -15,42 +15,89 @@ import (
 	"github.com/caarlos0/log"
 )
 
+// lifecycleStrategy installs a fetched release the way its install mode
+// requires. Direct binaries and system packages (including app bundles) differ
+// in destination, persistence and removal.
 type lifecycleStrategy struct {
-	install           func(installParams) (*installResult, error)
-	applyRequestFetch func(string, *providers.FetchOpts)
+	install func(installParams) (*installResult, error)
 }
 
 var lifecycleRegistry = map[string]lifecycleStrategy{
-	config.InstallModeBinary: {
-		install: installBinary,
-		applyRequestFetch: func(requestedName string, fetchOpts *providers.FetchOpts) {
-			if requestedName != "" {
-				fetchOpts.PackageName = filepath.Base(requestedName)
-			}
-		},
-	},
-	config.InstallModeSystemPackage: {
-		install: installSystemPackage,
-		applyRequestFetch: func(requestedName string, fetchOpts *providers.FetchOpts) {
-			fetchOpts.SystemPackage = true
-			fetchOpts.PackageName = requestedName
-			fetchOpts.PackageType = systempackage.NormalizeType(fetchOpts.PackageType)
-		},
-	},
+	config.InstallModeBinary:        {install: installBinary},
+	config.InstallModeSystemPackage: {install: installSystemPackage},
+}
+
+// installModeForKind maps the kind of a selected candidate to the install mode
+// that installs and later manages it.
+func installModeForKind(kind assets.Kind) string {
+	if slices.Contains(assets.SystemPackageKinds, kind) {
+		return config.InstallModeSystemPackage
+	}
+	return config.InstallModeBinary
+}
+
+// requestedKinds says which kinds of candidate a new install may select. A
+// strict system-package request admits only system kinds and an explicit
+// destination path only binaries; otherwise every kind competes.
+func requestedKinds(strictSystemPackage bool, requestedPath string) []assets.Kind {
+	if strictSystemPackage {
+		return assets.SystemPackageKinds
+	}
+	if systemPackagePathLooksExplicit(requestedPath) {
+		return []assets.Kind{assets.KindBinary}
+	}
+	return nil
+}
+
+// applyRequestedName makes the requested command name the product the
+// selection aims for.
+func applyRequestedName(requestedName string, fetchOpts *providers.FetchOpts) {
+	if requestedName != "" {
+		fetchOpts.PackageName = filepath.Base(requestedName)
+	}
+}
+
+// installRelease installs a source that has no managed entry. One fetch ranks
+// the candidates of every allowed kind together and downloads the best; the
+// lifecycle of that candidate's kind then installs it.
+func installRelease(opts installParams) (*installResult, error) {
+	existing := existingConfigBinary(opts)
+	destination := os.ExpandEnv(opts.Path)
+	fetchOpts, _ := binaryFetchRequest(opts, destination, existing)
+
+	p, file, err := fetchBinary(opts.URL, opts.Provider, fetchOpts, opts.AllowProviderFallback)
+	if err != nil {
+		return nil, err
+	}
+	opts.fetched = &fetchedRelease{provider: p, file: file}
+
+	mode := installModeForKind(file.Kind)
+	if mode == config.InstallModeSystemPackage {
+		// System packages have no destination file.
+		opts.Path, opts.ResolvePath = "", false
+		if packageType, ok := systempackage.DetectType(file.Name); ok {
+			logSystemPackageSelected(packageType, opts.RequestedAppBundle)
+		}
+	}
+	log.Debugf("Selected %s %q (%s) for %q", file.Kind, file.SourceAsset, mode, opts.URL)
+	return lifecycleForMode(mode).install(opts)
 }
 
 // applyStoredFetch makes a fetch select the same release product a managed
 // binary was installed from.
 func applyStoredFetch(b *config.Binary, fetchOpts *providers.FetchOpts) error {
+	fetchOpts.PreferSystemPackage = false
 	if b.IsSystemPackage() {
 		packageType := systempackage.NormalizeType(b.PackageType)
 		if packageType == "" {
 			return fmt.Errorf("binary %s is in system-package mode but has no package_type metadata", b.Path)
 		}
-		fetchOpts.SystemPackage = true
+		fetchOpts.Kinds = []assets.Kind{systemKindOf(packageType)}
 		fetchOpts.PackageType = packageType
 	} else if err := validateStoredBinaryForReuse(b); err != nil {
 		return err
+	} else {
+		fetchOpts.Kinds = []assets.Kind{assets.KindBinary}
 	}
 
 	fetchOpts.PackagePath = b.PackagePath
@@ -82,6 +129,14 @@ func validateStoredBinaryForReuse(b *config.Binary) error {
 		return fmt.Errorf("stored entry %s is not a runnable binary and cannot be updated safely; remove the managed entry and reinstall it: %w", b.Path, err)
 	}
 	return nil
+}
+
+// systemKindOf is the kind of asset a stored system package type installs from.
+func systemKindOf(packageType string) assets.Kind {
+	if packageType == systempackage.TypeApp {
+		return assets.KindAppBundle
+	}
+	return assets.KindSystemPackage
 }
 
 func lifecycleForMode(mode string) lifecycleStrategy {
@@ -129,19 +184,6 @@ func storedInstallParams(b *config.Binary, url string, fetchOpts providers.Fetch
 		LogicalName:           b.RemoteName,
 		AppBundle:             b.AppBundle,
 	}
-}
-
-func requestedInstallModes(strictSystemPackage, preferSystemPackage bool, requestedPath string) []string {
-	if strictSystemPackage {
-		return []string{config.InstallModeSystemPackage}
-	}
-	if systemPackagePathLooksExplicit(requestedPath) {
-		return []string{config.InstallModeBinary}
-	}
-	if preferSystemPackage {
-		return []string{config.InstallModeSystemPackage, config.InstallModeBinary}
-	}
-	return []string{config.InstallModeBinary, config.InstallModeSystemPackage}
 }
 
 // reinstallStored reinstalls b from its stored metadata. A record from before

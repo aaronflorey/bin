@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
+	"github.com/aaronflorey/bin/pkg/assets"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
 )
@@ -116,7 +118,7 @@ func TestWindowsInstallReusesSystemPackageOutsideDefaultPath(t *testing.T) {
 	if got.ResolvePath {
 		t.Fatal("system-package reinstall unexpectedly resolved a direct-binary path")
 	}
-	if !got.FetchOpts.SystemPackage || got.FetchOpts.PackageType != "dmg" {
+	if !slices.Equal(got.FetchOpts.Kinds, []assets.Kind{assets.KindSystemPackage}) || got.FetchOpts.PackageType != "dmg" {
 		t.Fatalf("system-package lifecycle metadata = %+v", got.FetchOpts)
 	}
 	if got.FetchOpts.ReleaseTagPrefix != providers.BareReleaseTagPrefix {

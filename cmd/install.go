@@ -96,14 +96,14 @@ func newInstallCmd() *installCmd {
 	enableSpinner(root.cmd)
 	root.cmd.Flags().BoolVarP(&root.opts.force, "force", "f", false, "Force the installation even if the file already exists")
 	root.cmd.Flags().BoolVar(&root.opts.newInstall, "new", false, "Select a new package from the source instead of updating an existing entry")
-	root.cmd.Flags().BoolVarP(&root.opts.all, "all", "a", false, "Show all compatible download options (skip product scoring)")
+	root.cmd.Flags().BoolVarP(&root.opts.all, "all", "a", false, "Show all compatible download options of every kind (skip product scoring)")
 	root.cmd.Flags().StringVarP(&root.opts.provider, "provider", "p", "", "Forces to use a specific provider")
 	root.cmd.Flags().StringVarP(&root.opts.autoSelect, "select", "s", "", "Auto select installation file (skips interactive prompt)")
 	root.cmd.Flags().IntVar(&root.opts.minAgeDays, "min-age-days", 0, "Require the selected release to be at least this many days old")
 	root.cmd.Flags().BoolVar(&root.opts.pin, "pin", false, "Pin installed version without prompting")
-	root.cmd.Flags().BoolVar(&root.opts.systemPackage, "system-package", false, "Install from compatible system package artifacts (deb, rpm, apk, flatpak, dmg on macOS)")
-	root.cmd.Flags().BoolVar(&root.opts.preferSystemPackage, "prefer-system-package", false, "Prefer compatible system package artifacts before direct binaries when installing")
-	root.cmd.Flags().StringVar(&root.opts.packageType, "package-type", "", "Restrict system package selection to a specific type (deb, rpm, apk, flatpak, dmg)")
+	root.cmd.Flags().BoolVar(&root.opts.systemPackage, "system-package", false, "Install only system packages and app bundles (deb, rpm, apk, flatpak, dmg, app.tar.gz)")
+	root.cmd.Flags().BoolVar(&root.opts.preferSystemPackage, "prefer-system-package", false, "Rank system packages and app bundles above direct binaries when several kinds are compatible")
+	root.cmd.Flags().StringVar(&root.opts.packageType, "package-type", "", "Restrict system package candidates to a specific type (deb, rpm, apk, flatpak, dmg, app)")
 	root.cmd.Flags().BoolVar(&root.opts.nonInteractive, "non-interactive", false, "Disable prompts and fail on ambiguous choices")
 	root.cmd.Flags().StringVar(&root.opts.completions, "completions", "off", "Automatically refresh completions for bash, zsh, fish, or off")
 	return root
@@ -205,10 +205,12 @@ func (root *installCmd) installTarget(cmd *cobra.Command, target installTarget) 
 	log.Debugf("Preparing install target url=%q path=%q", target.url, target.path)
 
 	resolved := resolveFetchRequest(target.url, root.opts.provider, providers.FetchOpts{
-		All:            root.opts.all,
-		AutoSelect:     root.opts.autoSelect,
-		PackageType:    root.opts.packageType,
-		NonInteractive: root.opts.nonInteractive,
+		All:                 root.opts.all,
+		AutoSelect:          root.opts.autoSelect,
+		Kinds:               requestedKinds(root.opts.systemPackage, target.path),
+		PreferSystemPackage: root.opts.preferSystemPackage,
+		PackageType:         root.opts.packageType,
+		NonInteractive:      root.opts.nonInteractive,
 	})
 	log.Debugf("Resolved install request %q to %q (requested version=%q)", target.url, resolved.url, resolved.requestedVersion)
 
@@ -335,52 +337,32 @@ func (root *installCmd) updateExisting(request installRequest, existing *config.
 	return nil
 }
 
-// installNew installs a source that has no managed entry yet, trying each
-// install mode in order and falling back only on compatibility failures.
+// installNew installs a source that has no managed entry. Binaries, system
+// packages and app bundles are ranked together in one selection pass; there is
+// no retry in another install mode.
 func (root *installCmd) installNew(request installRequest) error {
 	target, resolved := request.target, request.resolved
-	modes := requestedInstallModes(root.opts.systemPackage, root.opts.preferSystemPackage, target.path)
-	for idx, mode := range modes {
-		strategy := lifecycleForMode(mode)
-		fetchOpts := resolved.fetchOpts
-		strategy.applyRequestFetch(target.path, &fetchOpts)
+	fetchOpts := resolved.fetchOpts
+	applyRequestedName(target.path, &fetchOpts)
+	log.Debugf("Installing %q (path=%q, provider=%q, kinds=%v, prefer-system-package=%t, packageType=%q, release-prefix=%q)", resolved.url, request.resolvedPath, root.opts.provider, fetchOpts.Kinds, fetchOpts.PreferSystemPackage, fetchOpts.PackageType, fetchOpts.ReleaseTagPrefix)
 
-		requestedAppBundle := ""
-		if mode == config.InstallModeSystemPackage {
-			logSystemPackageSelected(fetchOpts.PackageType, target.path)
-			requestedAppBundle = target.path
-		}
-
-		directBinary := mode == config.InstallModeBinary
-		attemptPath := ""
-		if directBinary {
-			attemptPath = request.resolvedPath
-		}
-		log.Debugf("Attempting %q install for %q (path=%q, provider=%q, packageType=%q, release-prefix=%q)", mode, resolved.url, attemptPath, root.opts.provider, fetchOpts.PackageType, fetchOpts.ReleaseTagPrefix)
-
-		res, err := strategy.install(installParams{
-			URL:                resolved.url,
-			Provider:           root.opts.provider,
-			Path:               attemptPath,
-			Force:              root.opts.force,
-			Pinned:             request.pin,
-			MinAgeDays:         request.minAgeDays,
-			FetchOpts:          fetchOpts,
-			ResolvePath:        directBinary,
-			LogicalName:        requestedLogicalName(target.path),
-			RequestedAppBundle: requestedAppBundle,
-			CompletionShell:    root.opts.completionShell,
-		})
-		if err == nil {
-			log.Infof("Done installing %s %s", res.Name, res.Version)
-			return nil
-		}
-		log.WithError(err).Debugf("Install mode %q failed for %q", mode, resolved.url)
-		if idx == len(modes)-1 || !isCompatibilityError(err) {
-			return err
-		}
-		log.Warnf("Install mode %q did not yield a compatible asset for %s, trying %q", mode, resolved.url, modes[idx+1])
+	res, err := installRelease(installParams{
+		URL:                resolved.url,
+		Provider:           root.opts.provider,
+		Path:               request.resolvedPath,
+		Force:              root.opts.force,
+		Pinned:             request.pin,
+		MinAgeDays:         request.minAgeDays,
+		FetchOpts:          fetchOpts,
+		ResolvePath:        request.resolvedPath != "",
+		LogicalName:        requestedLogicalName(target.path),
+		RequestedAppBundle: target.path,
+		CompletionShell:    root.opts.completionShell,
+	})
+	if err != nil {
+		return err
 	}
+	log.Infof("Done installing %s %s", res.Name, res.Version)
 	return nil
 }
 

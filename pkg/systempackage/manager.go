@@ -19,7 +19,7 @@ import (
 type Manager struct {
 	// Exec builds a command to run, like exec.Command.
 	Exec func(name string, args ...string) *exec.Cmd
-	// ApplicationsDir is where DMG app bundles are installed.
+	// ApplicationsDir is where app bundles are installed.
 	ApplicationsDir string
 	// Interactive reports whether the user can be prompted.
 	Interactive func() bool
@@ -30,8 +30,8 @@ type Manager struct {
 	ValidateExecutable func(path, name string) error
 }
 
-// NewManager returns a Manager for the host. validateExecutable checks DMG
-// app executables before they are copied.
+// NewManager returns a Manager for the host. validateExecutable checks app
+// bundle executables before they are copied.
 func NewManager(validateExecutable func(path, name string) error) *Manager {
 	return &Manager{
 		Exec:               exec.Command,
@@ -58,8 +58,8 @@ func StageArtifact(packageType string, src io.Reader) (string, error) {
 	return binfs.CreateTempFrom("", "bin-system-package-*."+NormalizeType(packageType), src)
 }
 
-// Install installs a package artifact with its type's package manager. DMG
-// images are installed with InstallDMG instead.
+// Install installs a package artifact with its type's package manager. App
+// bundle types are installed with InstallDMG or InstallAppBundle instead.
 func (m *Manager) Install(packageType, artifactPath string) error {
 	info, _ := lookupType(packageType)
 	if len(info.install) == 0 {
@@ -85,7 +85,7 @@ func (m *Manager) Uninstall(pkg Installed) error {
 	if packageID == "" {
 		return fmt.Errorf("could not determine installed package identifier for %s", pkg.Path)
 	}
-	if packageType == TypeDMG {
+	if IsBundleType(packageType) {
 		if err := os.RemoveAll(packageID); err != nil {
 			return fmt.Errorf("failed to remove app bundle %q: %w", packageID, err)
 		}
@@ -104,12 +104,12 @@ func (m *Manager) Uninstall(pkg Installed) error {
 }
 
 // installedPackageID asks the package manager which package owns the tracked
-// executable. For a DMG it is the app bundle's path.
+// executable. For an app bundle type it is the bundle's path.
 func (m *Manager) installedPackageID(pkg Installed, packageType string) (string, error) {
-	switch packageType {
-	case typeFlatpak:
+	switch {
+	case packageType == typeFlatpak:
 		return m.flatpakApplicationID(pkg)
-	case TypeDMG:
+	case IsBundleType(packageType):
 		bundlePath, err := m.ManagedBundlePath(pkg.AppBundle)
 		if err != nil {
 			return "", fmt.Errorf("%w for %s", err, pkg.Path)

@@ -35,10 +35,9 @@ func TestApplyStoredFetchBinaryKeepsPackagePathAndName(t *testing.T) {
 	}
 }
 
-func TestLifecycleForBinaryUsesRequestedPathBasenameAsProduct(t *testing.T) {
-	strategy := lifecycleForMode(config.InstallModeBinary)
+func TestRequestedNameUsesPathBasenameAsProduct(t *testing.T) {
 	fetchOpts := providers.FetchOpts{}
-	strategy.applyRequestFetch("/usr/local/bin/fff-mcp", &fetchOpts)
+	applyRequestedName("/usr/local/bin/fff-mcp", &fetchOpts)
 	if fetchOpts.PackageName != "fff-mcp" {
 		t.Fatalf("unexpected package name: %q", fetchOpts.PackageName)
 	}
@@ -57,8 +56,8 @@ func TestApplyStoredFetchSystemPackageAppliesStoredMetadata(t *testing.T) {
 	if err := applyStoredFetch(b, &fetchOpts); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !fetchOpts.SystemPackage {
-		t.Fatal("expected system package flag to be set")
+	if !slices.Equal(fetchOpts.Kinds, []assets.Kind{assets.KindSystemPackage}) {
+		t.Fatalf("stored dmg must only select system packages, got kinds %v", fetchOpts.Kinds)
 	}
 	if fetchOpts.PackageType != "dmg" {
 		t.Fatalf("expected normalized package type, got %q", fetchOpts.PackageType)
@@ -119,20 +118,46 @@ func TestStoredBinarySafetyValidation(t *testing.T) {
 	}
 }
 
-func TestRequestedInstallModes(t *testing.T) {
+func TestApplyStoredFetchLimitsSelectionToTheStoredKind(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
 	for _, tc := range []struct {
-		name         string
-		preferSystem bool
-		path         string
-		want         []string
+		name   string
+		stored config.Binary
+		want   []assets.Kind
 	}{
-		{"binary first by default", false, "", []string{config.InstallModeBinary, config.InstallModeSystemPackage}},
-		{"system package first when preferred", true, "tool", []string{config.InstallModeSystemPackage, config.InstallModeBinary}},
-		{"explicit path stays binary only", true, "./bin/tool", []string{config.InstallModeBinary}},
+		{"binary", config.Binary{Path: missing, RemoteName: "tool"}, []assets.Kind{assets.KindBinary}},
+		{"deb", config.Binary{Path: "/usr/bin/tool", InstallMode: config.InstallModeSystemPackage, PackageType: "deb"}, []assets.Kind{assets.KindSystemPackage}},
+		{"app bundle", config.Binary{Path: "/Applications/Tool.app/Contents/MacOS/Tool", InstallMode: config.InstallModeSystemPackage, PackageType: "app", AppBundle: "Tool.app"}, []assets.Kind{assets.KindAppBundle}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := requestedInstallModes(false, tc.preferSystem, tc.path); !slices.Equal(got, tc.want) {
-				t.Fatalf("requestedInstallModes() = %v, want %v", got, tc.want)
+			// A preference given to a new install must not move a stored install
+			// to another kind.
+			fetchOpts := providers.FetchOpts{PreferSystemPackage: true}
+			if err := applyStoredFetch(&tc.stored, &fetchOpts); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(fetchOpts.Kinds, tc.want) || fetchOpts.PreferSystemPackage {
+				t.Fatalf("kinds = %v prefer = %t, want %v without preference", fetchOpts.Kinds, fetchOpts.PreferSystemPackage, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestedKinds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		strict bool
+		path   string
+		want   []assets.Kind
+	}{
+		{"every kind competes by default", false, "", nil},
+		{"a plain command name leaves every kind", false, "tool", nil},
+		{"explicit path is binary only", false, "./bin/tool", []assets.Kind{assets.KindBinary}},
+		{"strict system package filters to system kinds", true, "tool", assets.SystemPackageKinds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := requestedKinds(tc.strict, tc.path); !slices.Equal(got, tc.want) {
+				t.Fatalf("requestedKinds() = %v, want %v", got, tc.want)
 			}
 		})
 	}

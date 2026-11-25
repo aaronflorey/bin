@@ -51,7 +51,7 @@ func TestProcessReaderPassesSystemPackagesThroughUnchanged(t *testing.T) {
 	apk = append(apk, alpineSegment(t, map[string][]byte{"usr/bin/tool": []byte("#!/bin/sh\necho hi\n")}, true)...)
 	wantSHA := digest.Bytes(apk)
 
-	filter := NewFilter(&FilterOpts{SystemPackage: true, PackageType: "apk", NonInteractive: true})
+	filter := NewFilter(&FilterOpts{Kinds: SystemPackageKinds, PackageType: "apk", NonInteractive: true})
 	final, err := filter.ProcessReader("tool-1.0.0-r0.apk", int64(len(apk)), bytes.NewReader(apk), wantSHA)
 	if err != nil {
 		t.Fatalf("ProcessReader() = %v, want the package passed through", err)
@@ -81,7 +81,7 @@ func TestProcessReaderPassesSystemPackagesThroughUnchanged(t *testing.T) {
 
 func TestProcessReaderVerifiesSystemPackageChecksum(t *testing.T) {
 	payload := []byte("not really a deb")
-	filter := NewFilter(&FilterOpts{SystemPackage: true, NonInteractive: true})
+	filter := NewFilter(&FilterOpts{Kinds: SystemPackageKinds, NonInteractive: true})
 	_, err := filter.ProcessReader("tool_1.0_amd64.deb", int64(len(payload)), bytes.NewReader(payload), "0000")
 	if !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("ProcessReader() error = %v, want checksum mismatch", err)

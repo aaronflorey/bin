@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aaronflorey/bin/pkg/config"
@@ -21,7 +22,7 @@ func TestUnixInstallDestinationWithBackslashUsesDefaultPath(t *testing.T) {
 		newProvider = originalProviderFactory
 	})
 	newProvider = func(string, string) (providers.Provider, error) {
-		return testFetchProvider{}, nil
+		return testFetchProvider{file: &providers.File{Data: strings.NewReader(""), Name: "tool", Version: "1.0.0"}}, nil
 	}
 
 	registry := make(map[string]lifecycleStrategy, len(originalRegistry))

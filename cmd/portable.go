@@ -72,8 +72,7 @@ func validatePortableName(name string) error {
 }
 
 func importedBinaryPath(defaultPath string, binary portableBinary) (string, error) {
-	if binary.IsSystemPackage() &&
-		systempackage.NormalizeType(binary.PackageType) == systempackage.TypeDMG && binary.AppBundle != "" {
+	if binary.IsSystemPackage() && systempackage.IsBundleType(binary.PackageType) && binary.AppBundle != "" {
 		return packageManager.ManagedExecutablePath(binary.AppBundle, binary.Name)
 	}
 	return filepath.Join(defaultPath, binary.Name), nil

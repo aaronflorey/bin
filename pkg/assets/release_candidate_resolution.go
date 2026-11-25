@@ -118,6 +118,9 @@ type ReleaseCandidate struct {
 	Format        ReleasePackageFormat
 	ImpliedTarget ReleaseTarget
 	Variant       string
+	// Kind is how the artifact installs. It ranks candidates before any
+	// packaging preference, so a better kind wins whatever its format.
+	Kind Kind
 }
 
 // releaseCandidateResolutionRequest describes an intended product and target.
@@ -126,7 +129,11 @@ type releaseCandidateResolutionRequest struct {
 	Product            string
 	Target             ReleaseTarget
 	PackagePreferences []ReleasePackageFormat
-	ExplicitID         string
+	// KindPreferences lists the kinds best first. Only the best kind that has
+	// an eligible candidate takes part in the rest of the resolution; empty
+	// leaves every kind in play.
+	KindPreferences []Kind
+	ExplicitID      string
 }
 
 // releaseCandidateResolution is the selected candidate and every candidate that
@@ -189,6 +196,7 @@ func selectEligibleReleaseCandidate(candidates []ReleaseCandidate, request relea
 	if len(eligible) == 0 {
 		return nil, releaseCandidateResolutionError(ReleaseCandidateIncompatible, request.ExplicitID, candidateIDs(candidates))
 	}
+	eligible = preferKind(eligible, request.KindPreferences)
 	eligible = preferExactABI(eligible, request.Target.ABI)
 	eligible = mostSpecific(eligible, func(candidate ReleaseCandidate) int { return releaseSpecificity(candidate, true) })
 	eligible = preferExactArchitecture(eligible, request.Target.Architecture)
@@ -205,6 +213,16 @@ func selectEligibleReleaseCandidate(candidates []ReleaseCandidate, request relea
 		return strings.Compare(a.ID, b.ID)
 	})
 	return &releaseCandidateResolution{Candidate: eligible[0], EligibleCandidates: eligible}, nil
+}
+
+// preferKind keeps the candidates of the best-ranked kind present.
+func preferKind(candidates []ReleaseCandidate, ranking []Kind) []ReleaseCandidate {
+	for _, kind := range ranking {
+		if best := slices.DeleteFunc(slices.Clone(candidates), func(c ReleaseCandidate) bool { return c.Kind != kind }); len(best) > 0 {
+			return best
+		}
+	}
+	return candidates
 }
 
 func preferExactABI(candidates []ReleaseCandidate, requested []string) []ReleaseCandidate {
@@ -429,6 +447,7 @@ func describeReleaseCandidate(asset *Asset, intendedProduct string) ReleaseCandi
 		CPUVariant:   namedTargetFacts(lower, cpuVariantTable),
 	}
 
+	candidate.Kind = KindOf(asset.Name)
 	candidate.Format = ReleasePackageFormat(releaseAssetFormat(lower))
 	if packageOS := systempackage.FileOS(lower); packageOS != "" {
 		candidate.Format = systemPackageFormat

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 
@@ -15,7 +16,7 @@ import (
 var packageManager = systempackage.NewManager(assets.ValidateRunnablePayload)
 
 func installSystemPackage(opts installParams) (*installResult, error) {
-	p, pResult, err := fetchBinary(opts.URL, opts.Provider, opts.FetchOpts, opts.AllowProviderFallback)
+	p, pResult, err := opts.release(opts.FetchOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +42,7 @@ func installSystemPackage(opts installParams) (*installResult, error) {
 	}
 
 	var before map[string]string
-	if pkgType != systempackage.TypeDMG {
+	if !systempackage.IsBundleType(pkgType) {
 		before = systempackage.SnapshotPathCommands()
 	}
 
@@ -59,8 +60,8 @@ func installSystemPackage(opts installParams) (*installResult, error) {
 	defer os.Remove(artifactPath)
 
 	var resolvedPath, trackedName, appBundle string
-	if pkgType == systempackage.TypeDMG {
-		app, err := packageManager.InstallDMG(artifactPath, systempackage.AppIdentity{
+	if systempackage.IsBundleType(pkgType) {
+		app, err := installAppBundle(pkgType, artifactPath, systempackage.AppIdentity{
 			Requested: opts.RequestedAppBundle,
 			Stored:    opts.AppBundle,
 			Legacy:    opts.LogicalName,
@@ -114,6 +115,22 @@ func installSystemPackage(opts installParams) (*installResult, error) {
 	}
 
 	return &installResult{Name: trackedName, Version: pResult.Version, Path: configPath}, nil
+}
+
+// installAppBundle installs the app bundle a staged DMG or app archive holds.
+func installAppBundle(packageType, artifactPath string, identity systempackage.AppIdentity, nonInteractive bool) (systempackage.App, error) {
+	if packageType == systempackage.TypeDMG {
+		return packageManager.InstallDMG(artifactPath, identity, nonInteractive)
+	}
+	extracted, err := os.MkdirTemp("", "bin-app-extract-*")
+	if err != nil {
+		return systempackage.App{}, err
+	}
+	defer os.RemoveAll(extracted)
+	if _, err := assets.ExtractAppBundle(artifactPath, extracted); err != nil {
+		return systempackage.App{}, fmt.Errorf("failed to unpack app archive: %w", err)
+	}
+	return packageManager.InstallAppBundle(extracted, identity, nonInteractive)
 }
 
 func uninstallSystemPackage(b *config.Binary) error {
