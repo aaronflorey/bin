@@ -22,6 +22,7 @@
 | `export` | Write managed binaries as JSON | Writes to stdout unless a file is passed. |
 | `import` | Read managed binaries from JSON | `--skip-ensure` skips the post-import ensure step. |
 | `pin` / `unpin` | Toggle update pinning | Accept binary names or paths. |
+| `move` | Move a tracked binary to another directory or path | Alias: `mv`. The destination is a directory (keeps the filename) or a full file path; both `/usr/local/bin` and `/usr/local/bin/tool` land at the same place. Asks to use `sudo` when the destination is not writable. Fails if the destination exists or is managed. Rejects system-package installs. Completions are left in place. |
 | `remove` | Uninstall tracked binaries | Aliases: `rm`, `r`, `uninstall`. With no args, opens an interactive picker. `--yes` is required for system-package removals in non-interactive mode. |
 | `list` | List tracked binaries | Alias: `ls`. `--format=table|json`. |
 | `prune` | Remove config entries whose binaries no longer exist | `--force` skips the confirmation prompt. |

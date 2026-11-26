@@ -609,6 +609,31 @@ func UpsertBinaries(binaries ...*Binary) error {
 	})
 }
 
+// MoveBinary re-keys the managed record at oldPath to newPath in one config
+// write. The record keeps its other fields, machine-local completion settings
+// included.
+func MoveBinary(oldPath, newPath string) error {
+	return mutateConfig(func(current *config) error {
+		for _, p := range []string{oldPath, newPath} {
+			if err := checkBinaryResolved(current, p); err != nil {
+				return err
+			}
+		}
+		binary, ok := current.Bins[oldPath]
+		if !ok {
+			return fmt.Errorf("%s is not managed by bin", oldPath)
+		}
+		if _, taken := current.Bins[newPath]; taken {
+			return fmt.Errorf("%s is already managed by bin", newPath)
+		}
+		moved := CloneBinary(binary)
+		moved.Path = newPath
+		delete(current.Bins, oldPath)
+		current.Bins[newPath] = moved
+		return nil
+	})
+}
+
 // RemoveBinariesLocked removes paths while holding the config locks. When
 // beforeRemove is present, it runs for each current record before any record
 // is forgotten. The callback is for best-effort cleanup; it cannot prevent

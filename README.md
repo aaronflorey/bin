@@ -141,6 +141,7 @@ jobs:
 | `bin outdated`              | Show binaries with newer versions available | `bin outdated --format=json`     |
 | `bin update [binary...]`    | Update binaries (all or specified)         | `bin update`                     |
 | `bin remove [binary...]`    | Remove binaries (aliases: `rm`, `r`, `uninstall`) | `bin remove gh kubectl`          |
+| `bin move <binary> <dir\|path>` | Move a binary to another location (alias: `mv`) | `bin move bat /usr/local/bin`    |
 | `bin ensure`                | Ensure all configured binaries are present | `bin ensure`                     |
 | `bin pin <binary...>`       | Pin current version (prevent updates)      | `bin pin terraform`              |
 | `bin unpin <binary...>`     | Unpin binaries (allow updates)             | `bin unpin terraform`            |

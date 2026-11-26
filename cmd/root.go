@@ -154,6 +154,7 @@ func newRootCmd(version string, exit func(int)) *rootCmd {
 		newImportCmd().cmd,
 		newPinCmd().cmd,
 		newUnpinCmd().cmd,
+		newMoveCmd().cmd,
 		newRemoveCmd().cmd,
 		newRecoverCmd().cmd,
 		newListCmd().cmd,
