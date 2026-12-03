@@ -450,9 +450,11 @@ func insideX8664(name string, i int) bool {
 // so the installed binary gets the tool's own name. A run of platform, version
 // and target-triple tokens is removed when it ends the name or states an
 // architecture or the given version; other runs, such as the "apple" in
-// "gh-apple-notes_darwin_arm64", are part of the product. The first token is
-// always kept, and the packaging extension is left alone. A name without tokens
-// is returned unchanged; otherwise the result is lowercase.
+// "gh-apple-notes_darwin_arm64", are part of the product. A leading run is
+// removed only when it states an architecture or version and a product token
+// follows ("x86_64-unknown-linux-gnu-rmz"), and the packaging extension is left
+// alone. A name without tokens is returned unchanged; otherwise the result is
+// lowercase.
 func SanitizeName(name, version string) string {
 	stem, extension := splitPackagingSuffix(strings.ToLower(name))
 	tokens, seps := splitName(stem, "-_.")
@@ -470,7 +472,7 @@ func SanitizeName(name, version string) string {
 		kept.WriteString(tokens[i])
 	}
 	droppable := func(i int) bool {
-		return i > 0 && (versionTokens[i] || dotted[i] || isPlatformToken(tokens[i]) || isTripleFillerToken(tokens[i]))
+		return versionTokens[i] || dotted[i] || isPlatformToken(tokens[i]) || isTripleFillerToken(tokens[i])
 	}
 	for i := 0; i < len(tokens); {
 		if !droppable(i) {
@@ -484,7 +486,8 @@ func SanitizeName(name, version string) string {
 			hasFact = hasFact || !isTripleFillerToken(tokens[end])
 			statesTarget = statesTarget || versionTokens[end] || archTable.knows(tokens[end])
 		}
-		if !hasFact || (end < len(tokens) && !statesTarget) {
+		leading := i == 0 && (end == len(tokens) || !statesTarget)
+		if leading || !hasFact || (end < len(tokens) && !statesTarget) {
 			for ; i < end; i++ {
 				keep(i)
 			}

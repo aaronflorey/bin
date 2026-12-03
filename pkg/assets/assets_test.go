@@ -86,6 +86,8 @@ func TestSanitizeName(t *testing.T) {
 		{"ripgrep-13.0.0-x86_64-unknown-linux-musl.tar.gz", "13.0.0", "ripgrep.tar.gz"},
 		{"mytool-v1.0.0-aarch64-apple-darwin.tar.gz", "v1.0.0", "mytool.tar.gz"},
 		{"fff-mcp-aarch64-pc-windows-msvc", "", "fff-mcp"},
+		{"x86_64-unknown-linux-gnu-rmz", "3.2.1", "rmz"},
+		{"linux-tool", "", "linux-tool"},
 		// Versions, with the packaging extension and original separators kept.
 		{"tool_1.2.3-beta.1_linux_amd64.tar.gz", "1.2.3-beta.1", "tool.tar.gz"},
 		{"tool-v2.0.0-linux-amd64-static.tar.gz", "v2.0.0", "tool-static.tar.gz"},
