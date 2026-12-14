@@ -1,0 +1,114 @@
+name: Install reliability
+
+on:
+  schedule:
+    - cron: '19 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release-discovery:
+    name: inspect ten fresh releases
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Restore inspected repository history
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: .reliability-seen
+          key: install-reliability-seen-${{ github.run_id }}
+          restore-keys: install-reliability-seen-
+      - name: Build bin
+        run: go build -o ./bin-test .
+      - name: Inspect fresh public releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-discovery.mjs
+      - name: Save inspected repository history
+        if: always()
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: .reliability-seen
+          key: install-reliability-seen-${{ github.run_id }}
+
+  tart-app-smoke:
+    name: Tart 2.43.0 app install smoke
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Build bin
+        run: go build -o ./bin-test .
+      - name: Install, verify, and remove Tart 2.43.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOME: ${{ runner.temp }}/tart-smoke-home
+          BIN_CONFIG: ${{ runner.temp }}/tart-smoke-config.json
+          BIN_EXE_DIR: ${{ runner.temp }}/tart-smoke-bin
+        run: |
+          mkdir -p "$HOME" "$BIN_EXE_DIR"
+          test ! -e /Applications/tart.app
+          ./bin-test install --non-interactive --package-type app \
+            github.com/openai/tart/releases/tag/2.43.0
+          test -d /Applications/tart.app
+          test -x /Applications/tart.app/Contents/MacOS/tart
+          jq -e '
+            [.bins[] | select(
+              .app_bundle == "tart.app" and
+              .package_type == "app" and
+              .install_mode == "system-package" and
+              .version == "2.43.0" and
+              .source_asset == "tart.tar.gz" and
+              (.path | endswith("/tart.app/Contents/MacOS/tart"))
+            )] | length == 1
+          ' "$BIN_CONFIG" >/dev/null
+          installed_path="$(jq -r '.bins[] | select(.app_bundle == "tart.app" and .version == "2.43.0") | .path' "$BIN_CONFIG")"
+          test "$installed_path" = /Applications/tart.app/Contents/MacOS/tart
+          test -d /Applications/tart.app
+          rm -rf -- /Applications/tart.app
+          test ! -e /Applications/tart.app
+          ./bin-test ensure "$installed_path"
+          test -d /Applications/tart.app
+          test -x "$installed_path"
+          jq -e '[.bins[] | select(.app_bundle == "tart.app" and .version == "2.43.0" and .source_asset == "tart.tar.gz")] | length == 1' "$BIN_CONFIG" >/dev/null
+          ./bin-test remove --yes "$installed_path"
+          test ! -e /Applications/tart.app
+          jq -e '[.bins[] | select(.app_bundle == "tart.app")] | length == 0' "$BIN_CONFIG" >/dev/null
+          latest_tag() {
+            curl -fsS \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H 'Accept: application/vnd.github+json' \
+              https://api.github.com/repos/openai/tart/releases/latest | jq -er '.tag_name'
+          }
+          before_latest="$(latest_tag)"
+          ./bin-test install --non-interactive --package-type app https://github.com/openai/tart
+          latest_path="$(jq -r '.bins[] | select(.app_bundle == "tart.app" and .install_mode == "system-package" and .package_type == "app") | .path' "$BIN_CONFIG")"
+          latest_version="$(jq -r '.bins[] | select(.app_bundle == "tart.app" and .package_type == "app") | .version' "$BIN_CONFIG")"
+          latest_source_asset="$(jq -r '.bins[] | select(.app_bundle == "tart.app" and .package_type == "app") | .source_asset' "$BIN_CONFIG")"
+          after_latest="$(latest_tag)"
+          test "$latest_path" = /Applications/tart.app/Contents/MacOS/tart
+          test -x "$latest_path"
+          test -n "$latest_source_asset"
+          if [ "$latest_version" != "$before_latest" ] && [ "$latest_version" != "$after_latest" ]; then
+            echo "::error::Tart latest install selected $latest_version, while the release changed from $before_latest to $after_latest"
+            exit 1
+          fi
+          ./bin-test remove --yes "$latest_path"
+          test ! -e /Applications/tart.app
+          jq -e '[.bins[] | select(.app_bundle == "tart.app")] | length == 0' "$BIN_CONFIG" >/dev/null
+          echo "Tart 2.43.0 exact asset, bundle, reload/ensure, and removal verified; unpinned URL + app flag selected $latest_version (latest before: $before_latest, after: $after_latest). Tart executables were not run." >> "$GITHUB_STEP_SUMMARY"

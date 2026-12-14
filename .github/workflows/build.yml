@@ -28,6 +28,12 @@ jobs:
         check-latest: true
     - name: Test
       run: go test ./...
+    - name: Capture compatibility resolution outcomes
+      if: always()
+      run: go test -json -count=1 -run '^TestCompatibilityCorpus$' ./pkg/assets > "$RUNNER_TEMP/compatibility-test.json"
+    - name: Summarize pinned compatibility test outcomes
+      if: always()
+      run: node .github/scripts/corpus-summary.mjs --test-json "$RUNNER_TEMP/compatibility-test.json" >> "$GITHUB_STEP_SUMMARY"
     - name: Race test
       run: go test -race ./...
     - name: Coverage
@@ -69,7 +75,7 @@ jobs:
       with:
         node-version: '20'
     - name: Run built-in action tests
-      run: node --test action/setup.test.js
+      run: node --test action/setup.test.js .github/scripts/release-discovery.test.mjs .github/scripts/corpus-summary.test.mjs
   install-smoke:
     name: install smoke (${{ matrix.tool.name }})
     runs-on: ubuntu-latest

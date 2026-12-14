@@ -55,6 +55,7 @@ func (e *ArchiveMemberResolutionError) Unwrap() error {
 type archiveMemberResolutionRequest struct {
 	packagePath       string
 	logicalName       string
+	selectionProduct  string
 	explicit          string
 	explicitSelection bool
 }
@@ -90,6 +91,11 @@ func resolveArchiveMember(inventory *artifactInventory, request archiveMemberRes
 		return candidates[0], nil
 	}
 	entry, err := resolveArchiveMemberBasename(candidates, request.logicalName)
+	if errors.Is(err, ErrNoEligibleArchiveMember) && request.packagePath == "" && request.selectionProduct != "" {
+		if productEntry, productErr := resolveArchiveMemberBasename(candidates, request.selectionProduct); productEntry != nil || !errors.Is(productErr, ErrNoEligibleArchiveMember) {
+			return productEntry, productErr
+		}
+	}
 	if errors.Is(err, ErrNoEligibleArchiveMember) && request.packagePath == "" {
 		return nil, archiveMemberResolutionErrorWithCandidates(ArchiveMemberAmbiguous, request.logicalName, candidates)
 	}

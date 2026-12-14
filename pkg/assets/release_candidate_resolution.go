@@ -462,6 +462,9 @@ func describeReleaseCandidate(asset *Asset, intendedProduct string) ReleaseCandi
 		candidate.Format = standaloneFormats[i].format
 		candidate.ImpliedTarget.OS = []string{standaloneFormats[i].os}
 	}
+	if candidate.Kind == KindAppBundle {
+		candidate.Format = "app-archive"
+	}
 	candidate.Variant = releaseBuildVariant(lower, candidate.Product)
 	return candidate
 }

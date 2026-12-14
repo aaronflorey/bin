@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/aaronflorey/bin/pkg/config"
 )
 
 func TestResolveArchiveMemberDeterministicIdentityOrder(t *testing.T) {
@@ -45,6 +47,61 @@ func TestResolveArchiveMemberDeterministicIdentityOrder(t *testing.T) {
 		if err != nil || entry.identity != "tool-v2/bin/tool" {
 			t.Fatalf("resolve with helper wrapper = %v, %v; want tool-v2/bin/tool", entry, err)
 		}
+	}
+}
+
+func TestArchiveMemberUsesSelectedProductWhenRepositoryAliasDoesNotMatch(t *testing.T) {
+	useHost(t, testDarwinARM)
+	filter := NewFilter(&FilterOpts{})
+	filter.repoName = "nushell"
+	filter.selectionIntent = &config.SelectionDescriptor{LogicalProduct: "nu"}
+	entry, err := filter.resolveReleaseArchiveMember(resolverInventory(t, "nu", "nu_plugin_show"))
+	if err != nil || entry.identity != "nu" {
+		t.Fatalf("resolveReleaseArchiveMember() = %+v, %v; want exact nu product member", entry, err)
+	}
+}
+
+func TestArchiveMemberSelectedProductFallbackPreservesConflictingBasenames(t *testing.T) {
+	useHost(t, testDarwinARM)
+	filter := NewFilter(&FilterOpts{})
+	filter.repoName = "nushell"
+	filter.selectionIntent = &config.SelectionDescriptor{LogicalProduct: "nu"}
+	_, err := filter.resolveReleaseArchiveMember(resolverInventory(t, "bin/nu", "plugins/nu", "nu_plugin_show"))
+	if !errors.Is(err, ErrAmbiguousArchiveMember) {
+		t.Fatalf("resolveReleaseArchiveMember() error = %v, want ambiguity", err)
+	}
+}
+
+func TestArchiveMemberRepositoryBasenameMatchPrecedesSelectedProduct(t *testing.T) {
+	useHost(t, testDarwinARM)
+	filter := NewFilter(&FilterOpts{})
+	filter.repoName = "nushell"
+	filter.selectionIntent = &config.SelectionDescriptor{LogicalProduct: "nu"}
+	entry, err := filter.resolveReleaseArchiveMember(resolverInventory(t, "dist/nushell", "dist/nu/nu"))
+	if err != nil || entry.identity != "dist/nushell" {
+		t.Fatalf("resolveReleaseArchiveMember() = %+v, %v; want repository basename", entry, err)
+	}
+}
+
+func TestArchiveMemberDuplicateRepositoryBasenamesRemainAmbiguous(t *testing.T) {
+	useHost(t, testDarwinARM)
+	filter := NewFilter(&FilterOpts{})
+	filter.repoName = "nushell"
+	filter.selectionIntent = &config.SelectionDescriptor{LogicalProduct: "nu"}
+	_, err := filter.resolveReleaseArchiveMember(resolverInventory(t, "dist-a/nushell", "dist-b/nushell", "dist/nu/nu"))
+	if !errors.Is(err, ErrAmbiguousArchiveMember) {
+		t.Fatalf("resolveReleaseArchiveMember() error = %v, want repository basename ambiguity", err)
+	}
+}
+
+func TestArchiveMemberProductFallbackDoesNotOverrideExplicitAsset(t *testing.T) {
+	useHost(t, testDarwinARM)
+	filter := NewFilter(&FilterOpts{AutoSelect: "nu.tar.gz"})
+	filter.repoName = "nushell"
+	filter.selectionIntent = &config.SelectionDescriptor{LogicalProduct: "nu"}
+	_, err := filter.resolveReleaseArchiveMember(resolverInventory(t, "nu", "nu_plugin_show"))
+	if !errors.Is(err, ErrAmbiguousArchiveMember) {
+		t.Fatalf("resolveReleaseArchiveMember() error = %v, want ambiguity with explicit asset", err)
 	}
 }
 

@@ -88,7 +88,7 @@ func (g *genericURL) Fetch(opts *FetchOpts) (*File, error) {
 	return &File{
 		Data:                  outFile.Source,
 		Name:                  outFile.Name,
-		Kind:                  assets.KindOf(filename),
+		Kind:                  outFile.Kind,
 		SourceAsset:           filename,
 		Version:               version,
 		PackagePath:           outFile.PackagePath,

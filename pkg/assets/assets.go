@@ -59,6 +59,7 @@ func (g FilteredAsset) String() string {
 type finalFile struct {
 	Source          io.Reader
 	Name            string
+	Kind            Kind
 	PackagePath     string
 	DownloadSHA256  string
 	InstalledSHA256 string
@@ -256,8 +257,14 @@ func (f *Filter) describeReleaseAssets(as []*Asset, intendedProduct string) []de
 	described := make([]describedReleaseAsset, 0, len(as))
 	for _, asset := range as {
 		// System packages were already matched to the requested type.
-		if KindOf(asset.Name) != KindBinary || isSupportedExt(asset.Name) {
-			described = append(described, describedReleaseAsset{asset: asset, candidate: describeReleaseCandidate(asset, intendedProduct)})
+		kind, _, _ := classifyAssetForFilter(f.opts, asset.Name)
+		if kind != KindBinary || isSupportedExt(asset.Name) {
+			candidate := describeReleaseCandidate(asset, intendedProduct)
+			if kind == KindAppBundle && KindOf(asset.Name) == KindBinary {
+				candidate.Kind = KindAppBundle
+				candidate.ImpliedTarget.OS = []string{"darwin"}
+			}
+			described = append(described, describedReleaseAsset{asset: asset, candidate: candidate})
 		}
 	}
 	return described
@@ -292,7 +299,7 @@ func releaseAssets(described []describedReleaseAsset) []*Asset {
 }
 
 // installPackagePreferences orders equally compatible packaging, best first.
-var installPackagePreferences = []ReleasePackageFormat{"standalone", "tar.gz", "tar.xz", "gz", "zip"}
+var installPackagePreferences = []ReleasePackageFormat{"app-archive", "standalone", "tar.gz", "tar.xz", "gz", "zip"}
 
 func (f *Filter) resolveReleaseAssets(as []*Asset, intendedProduct string) ([]*Asset, error) {
 	explicitSelection := f.selectedAsset
@@ -417,7 +424,7 @@ const nameDelimiters = "-_./\\ +"
 // alias "x86" inside a 64-bit name or "x86_64v3".
 func splitName(name, delimiters string) (tokens, seps []string) {
 	isDelimiter := func(i int) bool {
-		return strings.IndexByte(delimiters, name[i]) >= 0 && !insideX8664(name, i)
+		return strings.IndexByte(delimiters, name[i]) >= 0 && !insideSplitArchitecture(name, i)
 	}
 	for i := 0; ; {
 		start := i
@@ -436,14 +443,22 @@ func splitName(name, delimiters string) (tokens, seps []string) {
 	}
 }
 
-// insideX8664 reports whether name[i] is the underscore of an "x86_64" word.
+// insideSplitArchitecture keeps common split 64-bit spellings in one token.
 // Whatever follows belongs to the same token: "x86_64v3" names no architecture.
-func insideX8664(name string, i int) bool {
-	if name[i] != '_' || !strings.HasPrefix(name[i:], "_64") || !strings.HasSuffix(name[:i], "x86") {
+func insideSplitArchitecture(name string, i int) bool {
+	if name[i] != '_' && name[i] != '-' || !strings.HasPrefix(name[i+1:], "64") {
 		return false
 	}
-	before := i - len("x86") - 1
-	return before < 0 || !isAlphaNumeric(name[before])
+	for _, prefix := range []string{"x86", "arm"} {
+		if !strings.HasSuffix(name[:i], prefix) {
+			continue
+		}
+		before := i - len(prefix) - 1
+		if before < 0 || !isAlphaNumeric(name[before]) {
+			return true
+		}
+	}
+	return false
 }
 
 // SanitizeName removes the version and platform tokens from a release file name
@@ -619,8 +634,11 @@ func (f *Filter) ProcessReader(name string, contentLength int64, reader io.Reade
 	if archiveSHA != "" && !digest.Matches(downloadSHA, archiveSHA) {
 		return nil, fmt.Errorf("sha256 mismatch: %w for %s: expected %s, got %s", ErrChecksumMismatch, name, archiveSHA, downloadSHA)
 	}
-
-	if KindOf(name) != KindBinary {
+	kind, _, _ := classifyAssetForFilter(f.opts, name)
+	if kind == KindAppBundle && f.memberSelected {
+		return nil, fmt.Errorf("an app bundle cannot be installed as a selected archive member: %w", ErrNoCompatibleFiles)
+	}
+	if kind != KindBinary {
 		// The package manager reads the payload as downloaded, whatever its
 		// framing: an Alpine .apk is concatenated gzip members, not an archive.
 		file, err := os.Open(tempPath)
@@ -628,7 +646,7 @@ func (f *Filter) ProcessReader(name string, contentLength int64, reader io.Reade
 			return nil, err
 		}
 		handedOver = true
-		final := &finalFile{Source: removeOnClose{file}, Name: name, DownloadSHA256: downloadSHA, InstalledSHA256: downloadSHA, UnchangedBytes: true}
+		final := &finalFile{Source: removeOnClose{file}, Name: name, Kind: kind, DownloadSHA256: downloadSHA, InstalledSHA256: downloadSHA, UnchangedBytes: true}
 		f.recordProcessingIntegrity(final)
 		return final, nil
 	}
@@ -639,6 +657,9 @@ func (f *Filter) ProcessReader(name string, contentLength int64, reader io.Reade
 	}
 	handedOver = true
 	final := *result.final
+	if final.Kind == "" {
+		final.Kind = KindBinary
+	}
 	final.Source = &artifactResultReader{result: result, reader: result.final.Source}
 	f.recordProcessingIntegrity(&final)
 	return &final, nil

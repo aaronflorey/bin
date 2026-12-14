@@ -67,6 +67,47 @@ The GitHub Actions workflow also runs install and action smoke tests for:
 - pinned installs
 - the composite GitHub Action (`action.yml`)
 
+## Installation reliability workflows
+
+Every pull request runs the pinned compatibility fixtures through `go test
+./...` on Linux, macOS, and Windows. The release workflow repeats that matrix on
+the exact branch revision and waits for it before release-please can publish a
+tag or release. The Linux build job captures JSON from a fresh run of
+`TestCompatibilityCorpus` and reports actual passes over attempted cases by
+target, recorded packaging pattern, batch, and resolution path. The summary
+lists failures and skipped, blocked, or missing cases as unverified, and counts
+the two explicit DMG selections separately. It also keeps manifest expectations
+(default resolutions, ambiguities assisted with `--select`, and refusals) apart
+from observed Go test results. These tests exercise release selection and
+payload resolution, not installs or lifecycle operations. The
+[compatibility manifest](../pkg/assets/testdata/compatibility/manifest.json)
+contains the individual releases and expectations. The live release checks do
+not gate ordinary pull requests.
+
+`.github/workflows/install-reliability.yml` runs weekly and on manual dispatch.
+Its discovery job uses GitHub repository/release metadata to select ten
+previously unseen repositories with downloadable release assets, then invokes
+`bin inspect --json` against each exact latest tag. It never checks out or runs
+the projects' code. The summary records each inspect status and diagnostic,
+counts resolved, unresolved, and provider/infrastructure failures against the
+selected denominator, compares latest tags for repositories in
+`pkg/assets/testdata/compatibility/manifest.json`, and inspects only changed
+pinned releases. A failed or invalid inspect is not counted as resolved.
+
+Those figures describe read-only artifact resolution. They do not establish
+that an install flag works, the bundle or executable can be published, or a
+lifecycle operation succeeds. The separate macOS Tart smoke installs the
+pinned 2.43.0 app release into a fresh hosted runner, checks the exact source
+asset, bundle and app record, deletes that verified bundle and runs `ensure`
+in a new process, then removes it. It also installs the unpinned repository
+URL with `--package-type app` and checks the installed version against the
+GitHub latest tag before and after installation to account for a release
+changing mid-run. Neither Tart executable is run.
+Weekly repository history uses the GitHub Actions cache and can be evicted, so
+it is a rotation aid rather than a permanent ledger; the checked-in manifest is
+the durable pinned corpus. Keep live provider availability separate from the
+deterministic PR and release gates.
+
 The installer script (`install.sh`) always installs the latest published
 release, so its smoke test (`.github/workflows/install-script.yml`) runs when the
 script changes and after each release has finished uploading assets.

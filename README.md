@@ -201,9 +201,9 @@ bin install --prefer-system-package --package-type dmg github.com/getpaseo/paseo
 Supported system package types today are:
 
 - Linux: `deb`, `rpm`, `apk`, `flatpak`
-- macOS: `dmg`, and `app` (a `*.app.tar.gz`, `*.app.tgz` or `*.app.zip` archive holding one `.app` bundle)
+- macOS: `dmg`, and `app` (a tar or ZIP archive holding one top-level `.app` bundle; the release filename may be generic)
 
-On macOS, `.dmg` and app archive installs are app-focused rather than binary-focused. `bin` mounts the image (accepting an embedded license agreement) or unpacks the archive, copies the single `.app` bundle into `/Applications`, stores the installed app bundle name in config, and then uses that metadata so `update`, `ensure`, and `remove` continue to work. These updates only consider assets of the installed kind.
+On macOS, `.dmg` and app archive installs are app-focused rather than binary-focused. `--package-type app` requires an app even when a release also publishes a CLI. A generic archive is treated as an app candidate on macOS and accepted only when its contents hold one top-level `.app` bundle. `bin` mounts a disk image (accepting an embedded license agreement) or unpacks the archive, copies the single `.app` bundle into `/Applications`, stores the installed app bundle name in config, and then uses that metadata so `update`, `ensure`, and `remove` continue to work. These updates only consider assets of the installed kind.
 
 When a macOS release publishes both a CLI binary and a `.dmg` or app archive, the binary is chosen unless you pass `--prefer-system-package` or `--system-package`; then a `.dmg` is chosen over an app archive. For example:
 

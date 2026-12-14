@@ -103,7 +103,7 @@ func newInstallCmd() *installCmd {
 	root.cmd.Flags().BoolVar(&root.opts.pin, "pin", false, "Pin installed version without prompting")
 	root.cmd.Flags().BoolVar(&root.opts.systemPackage, "system-package", false, "Install only system packages and app bundles (deb, rpm, apk, flatpak, dmg, app.tar.gz)")
 	root.cmd.Flags().BoolVar(&root.opts.preferSystemPackage, "prefer-system-package", false, "Rank system packages and app bundles above direct binaries when several kinds are compatible")
-	root.cmd.Flags().StringVar(&root.opts.packageType, "package-type", "", "Restrict system package candidates to a specific type (deb, rpm, apk, flatpak, dmg, app)")
+	root.cmd.Flags().StringVar(&root.opts.packageType, "package-type", "", "Restrict candidates to a package type (deb, rpm, apk, flatpak, dmg, app; app requires a macOS app bundle)")
 	root.cmd.Flags().BoolVar(&root.opts.nonInteractive, "non-interactive", false, "Disable prompts and fail on ambiguous choices")
 	root.cmd.Flags().StringVar(&root.opts.completions, "completions", "off", "Automatically refresh completions for bash, zsh, fish, or off")
 	return root

@@ -25,11 +25,12 @@ func TestPackageFilesAreNotBinaries(t *testing.T) {
 	for _, name := range []string{
 		"tool-1.0-x86_64.pkg.tar.gz", "tool-1.0-x86_64.pkg.tar.zst", "tool-1.0-x86_64.pkg.tar",
 		"tool_1.0_windows_amd64.msi", "tool-1.0-py3-none-any.whl", "tool_1.0_amd64.deb",
+		"tool-aarch64-apple-darwin.pkg",
 	} {
 		if !looksLikePackageArtifact(name) {
 			t.Errorf("looksLikePackageArtifact(%q) = false", name)
 		}
-		if got := filterInstallableAssets(&FilterOpts{}, []*Asset{{Name: name}}); len(got) != 0 {
+		if got := filterInstallableAssets(&FilterOpts{Kinds: []Kind{KindBinary}}, []*Asset{{Name: name}}); len(got) != 0 {
 			t.Errorf("binary mode kept package file %q", name)
 		}
 	}

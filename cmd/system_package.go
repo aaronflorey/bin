@@ -33,6 +33,9 @@ func installSystemPackage(opts installParams) (*installResult, error) {
 	}
 
 	pkgType, ok := systempackage.DetectType(pResult.Name)
+	if !ok && pResult.Kind == assets.KindAppBundle {
+		pkgType, ok = systempackage.TypeApp, true
+	}
 	if !ok {
 		return nil, systempackage.NewCompatibilityError("selected artifact %q is not a supported system package", pResult.Name)
 	}

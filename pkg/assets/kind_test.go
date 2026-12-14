@@ -154,6 +154,37 @@ func TestKindsLimitTheCandidates(t *testing.T) {
 	}
 }
 
+func TestExplicitAppTypeRequiresAndFindsAnAppArchive(t *testing.T) {
+	useHost(t, testDarwinARM)
+	usePackageManagers(t, "app")
+	assets := []*Asset{
+		{Name: "kensaku-cli-macos-aarch64"},
+		{Name: "kensaku.tar.gz"},
+	}
+	selected, err := NewFilter(&FilterOpts{PackageType: "app", NonInteractive: true}).FilterAssets("kensaku", assets)
+	if err != nil || selected.Name != "kensaku.tar.gz" {
+		t.Fatalf("FilterAssets() = %+v, %v; want generic app archive", selected, err)
+	}
+
+	useHost(t, testLinuxAMD)
+	_, err = NewFilter(&FilterOpts{PackageType: "app", NonInteractive: true}).FilterAssets("kensaku", assets)
+	if err == nil || !strings.Contains(err.Error(), "compatible files") {
+		t.Fatalf("FilterAssets() on Linux = %v, want no compatible app candidate", err)
+	}
+}
+
+func TestExplicitAppTypePrefersNamedAppArchiveToGenericArchive(t *testing.T) {
+	useHost(t, testDarwinARM)
+	usePackageManagers(t, "app")
+	selected, err := NewFilter(&FilterOpts{PackageType: "app", NonInteractive: true}).FilterAssets("kensaku", []*Asset{
+		{Name: "kensaku.tar.gz"},
+		{Name: "kensaku.app.tar.gz"},
+	})
+	if err != nil || selected.Name != "kensaku.app.tar.gz" {
+		t.Fatalf("FilterAssets() = %+v, %v; want named app archive", selected, err)
+	}
+}
+
 func TestSystemPackagesNeedTheirManager(t *testing.T) {
 	useHost(t, testDarwinARM)
 	usePackageManagers(t) // no package manager at all

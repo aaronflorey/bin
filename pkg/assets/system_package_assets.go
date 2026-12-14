@@ -22,7 +22,7 @@ func filterInstallableAssets(opts *FilterOpts, as []*Asset) []*Asset {
 		if isNonExecutableName(asset.Name) {
 			continue
 		}
-		kind, packageType, ok := classifyAsset(asset.Name)
+		kind, packageType, ok := classifyAssetForFilter(opts, asset.Name)
 		if !ok || !opts.allowsKind(kind) {
 			continue
 		}
@@ -34,7 +34,20 @@ func filterInstallableAssets(opts *FilterOpts, as []*Asset) []*Asset {
 	return installable
 }
 
+// classifyAssetForFilter applies an explicit app request to supported archive
+// names whose contents, rather than suffix, will establish their kind.
+func classifyAssetForFilter(opts *FilterOpts, name string) (Kind, string, bool) {
+	appRequested := systempackage.NormalizeType(opts.PackageType) == systempackage.TypeApp || slices.Contains(opts.Kinds, KindAppBundle)
+	if appRequested && isMemberArchiveAsset(name) && !looksLikePackageArtifact(name) {
+		return KindAppBundle, systempackage.TypeApp, true
+	}
+	return classifyAsset(name)
+}
+
 func (o *FilterOpts) allowsKind(kind Kind) bool {
+	if systempackage.NormalizeType(o.PackageType) == systempackage.TypeApp && kind != KindAppBundle {
+		return false
+	}
 	return len(o.Kinds) == 0 || slices.Contains(o.Kinds, kind)
 }
 
@@ -121,7 +134,7 @@ func IsChecksumFile(name string) bool { return matchesByproduct(name, checksumBy
 var (
 	// nonBinaryPackageSuffixes are package formats outside systempackage that
 	// bin never installs as a binary.
-	nonBinaryPackageSuffixes = []string{".whl"}
+	nonBinaryPackageSuffixes = []string{".whl", ".pkg"}
 
 	archiveJunkSuffixes = []string{
 		".md", ".markdown", ".rst", ".adoc", ".txt", ".rtf",

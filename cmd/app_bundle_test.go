@@ -1,9 +1,7 @@
 package cmd
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,34 +15,11 @@ import (
 // appArchive is a release "Tool.app.tar.gz" whose executable prints version.
 func appArchive(t *testing.T, version string) []byte {
 	t.Helper()
-	var tarball bytes.Buffer
-	tw := tar.NewWriter(&tarball)
 	script := "#!/bin/sh\necho " + version + "\n"
-	for _, header := range []*tar.Header{
-		{Name: "Tool.app/", Typeflag: tar.TypeDir, Mode: 0o755},
-		{Name: "Tool.app/Contents/MacOS/Tool", Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(script))},
-	} {
-		if err := tw.WriteHeader(header); err != nil {
-			t.Fatal(err)
-		}
-		if header.Typeflag == tar.TypeReg {
-			if _, err := tw.Write([]byte(script)); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	var compressed bytes.Buffer
-	gw := gzip.NewWriter(&compressed)
-	if _, err := gw.Write(tarball.Bytes()); err != nil {
-		t.Fatal(err)
-	}
-	if err := gw.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return compressed.Bytes()
+	return tarGzipFixture(t, []fixtureArchiveEntry{
+		{name: "Tool.app/", mode: 0o755},
+		{name: "Tool.app/Contents/MacOS/Tool", mode: 0o755, body: []byte(script)},
+	})
 }
 
 // useAppBundleRelease serves Tool.app.tar.gz at version from the provider and

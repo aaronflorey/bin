@@ -256,6 +256,8 @@ func isCompletionArtifact(name string) bool {
 type artifactProcessingResult struct {
 	inventory   *artifactInventory
 	final       *finalFile
+	download    string
+	name        string
 	cleanup     func() error
 	transformed bool
 }
@@ -294,7 +296,7 @@ func (f *Filter) processReleaseArtifact(name, downloadPath, downloadSHA string) 
 	if err != nil {
 		return nil, err
 	}
-	result := &artifactProcessingResult{inventory: newArtifactInventory(), cleanup: func() error {
+	result := &artifactProcessingResult{inventory: newArtifactInventory(), download: downloadPath, name: name, cleanup: func() error {
 		return errors.Join(removeArtifactDownload(downloadPath), removeArtifactRoot(root))
 	}}
 	session := &extraction{filter: f, root: root, download: downloadPath, tracker: tracker, inventory: result.inventory}
@@ -316,10 +318,17 @@ func (f *Filter) selectArtifactPayload(result *artifactProcessingResult, downloa
 	if len(inventory.entries) == 0 {
 		return nil, fmt.Errorf("%w: %w", ErrNoCompatibleFiles, archiveMemberResolutionError(ArchiveMemberNoEligible, ""))
 	}
-	if bundleName, ok := inventoryAppBundle(inventory); ok {
-		return nil, fmt.Errorf("archive contains a macOS app bundle (%s) instead of a standalone binary: %w", bundleName, ErrNoCompatibleFiles)
-	}
 	recordArchiveMemberEligibility(inventory)
+	if bundleName, ok := inventoryAppBundle(inventory); ok && !f.memberSelected && f.opts.allowsKind(KindAppBundle) && f.opts.allowsPackage(systempackage.TypeApp) {
+		if host().OS != "darwin" {
+			return nil, fmt.Errorf("archive contains a macOS app bundle (%s), which is not installable on this host: %w", bundleName, ErrNoCompatibleFiles)
+		}
+		file, err := os.Open(result.download)
+		if err != nil {
+			return nil, err
+		}
+		return &finalFile{Source: file, Name: result.name, Kind: KindAppBundle, DownloadSHA256: downloadSHA, InstalledSHA256: downloadSHA, UnchangedBytes: true}, nil
+	}
 	f.recordArchiveInventory(inventory)
 	selectedEntry, err := f.resolveReleaseArchiveMember(inventory)
 	if err != nil {
@@ -443,6 +452,11 @@ func readBundledCompletion(stagedPath string) ([]byte, error) {
 // this owned inventory metadata.
 func recordArchiveMemberEligibility(inventory *artifactInventory) {
 	for _, entry := range inventory.entries {
+		if containsAppBundleComponent(entry.identity) {
+			entry.targetCompatible = false
+			entry.runnable = false
+			continue
+		}
 		entry.targetCompatible = memberMatchesHost(entry.identity)
 		entry.runnable = entry.stagedPath != "" && ValidateRunnablePayload(entry.stagedPath, entry.identity) == nil
 	}
@@ -464,6 +478,9 @@ func (f *Filter) resolveReleaseArchiveMember(inventory *artifactInventory) (*art
 		logicalName:       f.logicalName(f.repoName),
 		explicit:          f.member,
 		explicitSelection: f.memberSelected,
+	}
+	if f.selectedAsset == "" && f.opts.SelectionIntent == nil && f.selectionIntent != nil && f.selectionIntent.ArchiveMember == "" {
+		request.selectionProduct = f.selectionIntent.LogicalProduct
 	}
 	if !f.opts.SkipPathCheck {
 		request.packagePath = f.opts.PackagePath
@@ -537,25 +554,36 @@ func resolvePersistedArchiveMember(inventory *artifactInventory, member, product
 }
 
 func inventoryAppBundle(inventory *artifactInventory) (string, bool) {
-	var identities []string
-	for _, entry := range inventory.entries {
-		if entry.stagedPath != "" {
-			identities = append(identities, entry.identity)
-		}
-	}
-	return singleAppBundle(identities)
-}
-
-// singleAppBundle reports the bundle name when every file belongs to the same
-// top-level macOS ".app" bundle.
-func singleAppBundle(names []string) (string, bool) {
 	bundle := ""
-	for _, name := range names {
-		root, _, _ := strings.Cut(strings.Trim(strings.ReplaceAll(name, "\\", "/"), "/"), "/")
-		if systempackage.TrimAppSuffix(root) == root || (bundle != "" && root != bundle) {
+	for _, entry := range inventory.entries {
+		root := appBundleRoot(entry.identity)
+		if root == "" {
+			if isEligibleArchiveMember(entry) {
+				return "", false
+			}
+			continue
+		}
+		if bundle != "" && bundle != root {
 			return "", false
 		}
 		bundle = root
 	}
 	return bundle, bundle != ""
+}
+
+func appBundleRoot(identity string) string {
+	root, _, _ := strings.Cut(strings.Trim(strings.ReplaceAll(identity, "\\", "/"), "/"), "/")
+	if systempackage.TrimAppSuffix(root) != root {
+		return root
+	}
+	return ""
+}
+
+func containsAppBundleComponent(identity string) bool {
+	for _, component := range strings.Split(strings.ReplaceAll(identity, "\\", "/"), "/") {
+		if systempackage.TrimAppSuffix(component) != component {
+			return true
+		}
+	}
+	return false
 }

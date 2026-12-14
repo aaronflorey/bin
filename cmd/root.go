@@ -54,12 +54,17 @@ func (cmd *rootCmd) Execute(args []string) {
 		cmd.cmd.SetArgs([]string{"list"})
 	}
 
-	if err := cmd.cmd.Execute(); err != nil {
+	command, err := cmd.cmd.ExecuteC()
+	if err != nil {
 		code := 1
 		var eerr *exitError
 		if errors.As(err, &eerr) {
 			code = eerr.code
 		}
+		if command == nil {
+			command = cmd.cmd
+		}
+		reportCommandError(command.CommandPath(), err, code)
 		log.WithError(err).Error("command failed")
 		cmd.exit(code)
 	}

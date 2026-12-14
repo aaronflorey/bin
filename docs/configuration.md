@@ -121,6 +121,12 @@ completions sync` when configuring a shell or cleaning up a reported leftover.
 | `XDG_CONFIG_HOME` | Unix config path base. |
 | `APPDATA` | Windows config path base. |
 | `PATH` | Used to discover a writable default install directory when `default_path` is not set. |
+| `SENTRY_DSN` | Optional Sentry DSN for reporting sanitized root command failures. When unset or invalid, error reporting is disabled. |
+
+When `SENTRY_DSN` is valid, `bin` sends the Cobra command path, error type,
+and exit code for a failed command. It does not send the error message, command
+arguments, config contents, or user data. Reports are flushed for up to two
+seconds before the command exits.
 
 ### Configurable behavior
 

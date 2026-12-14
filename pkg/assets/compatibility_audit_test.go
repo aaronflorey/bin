@@ -144,10 +144,7 @@ func TestAuditCompressedNameAndMemberFailure(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	bzip, err := hex.DecodeString("425a6839314159265359b39191e3000002598000106800c00012610c4020003100000826684d36a0bd989f55c6e1218fc5dc914e14242ce46478c0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	bzip := compatibilityBzip2Script(t)
 	for suffix, compressed := range map[string][]byte{"gz": payload.Bytes(), "bz2": bzip} {
 		f := NewFilter(&FilterOpts{NonInteractive: true})
 		result, err := f.ProcessReader("restic_0.18.0_linux_amd64."+suffix, int64(len(compressed)), bytes.NewReader(compressed), "")
@@ -166,8 +163,17 @@ func TestAuditCompressedNameAndMemberFailure(t *testing.T) {
 			t.Fatalf("compressed executable recorded as archive member: %#v", f.SelectionIntent())
 		}
 	}
-	_, err = NewFilter(&FilterOpts{NonInteractive: true}).ProcessReader("tool", 4, strings.NewReader("junk"), "")
+	_, err := NewFilter(&FilterOpts{NonInteractive: true}).ProcessReader("tool", 4, strings.NewReader("junk"), "")
 	if !errors.Is(err, ErrNoEligibleArchiveMember) {
 		t.Fatalf("payload failure lost member reason: %v", err)
 	}
+}
+
+func compatibilityBzip2Script(t *testing.T) []byte {
+	t.Helper()
+	data, err := hex.DecodeString("425a6839314159265359b39191e3000002598000106800c00012610c4020003100000826684d36a0bd989f55c6e1218fc5dc914e14242ce46478c0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }

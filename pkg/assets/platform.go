@@ -70,8 +70,8 @@ var (
 	// 32-bit ARM revisions fold into "arm": release names use them for
 	// artifacts that run on any 32-bit ARM host, which Go reports as GOARCH=arm.
 	archTable = newAliasTable(
-		aliasGroup{"amd64", []string{"x86_64", "x64", "64bit"}},
-		aliasGroup{"arm64", []string{"aarch64"}},
+		aliasGroup{"amd64", []string{"x86_64", "x86-64", "x64", "64bit"}},
+		aliasGroup{"arm64", []string{"aarch64", "arm-64", "arm_64"}},
 		aliasGroup{"386", []string{"i386", "i586", "i686", "x86", "32bit"}},
 		aliasGroup{"arm", armRevisions},
 		aliasGroup{"ppc64", []string{"powerpc64"}},
@@ -79,6 +79,7 @@ var (
 		aliasGroup{"powerpc", nil},
 		aliasGroup{"s390x", nil},
 		aliasGroup{"riscv64", []string{"riscv64gc"}},
+		aliasGroup{"wasm", []string{"wasm32", "wasm64"}},
 		aliasGroup{"mips", nil},
 		aliasGroup{"mipsle", []string{"mipsel"}},
 		aliasGroup{"mips64", nil},
