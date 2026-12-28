@@ -16,6 +16,7 @@ import (
 
 	"github.com/aaronflorey/bin/pkg/binfs"
 	"github.com/h2non/filetype/matchers"
+	"github.com/klauspost/compress/zstd"
 	"github.com/krolaw/zipstream"
 	"github.com/ulikunitz/xz"
 )
@@ -37,8 +38,7 @@ const (
 // sniffSize covers the tar signature at offset 257.
 const sniffSize = 512
 
-// formatMatchers are tried in order against a payload header. Zstandard is
-// recognized only so that it can be rejected.
+// formatMatchers are tried in order against a payload header.
 var formatMatchers = []struct {
 	format  artifactFormat
 	matches func([]byte) bool
@@ -181,7 +181,7 @@ func (e *extraction) collectFormat(format artifactFormat, r io.Reader, name, sco
 	case artifactFormatZip:
 		e.transform(format)
 		return e.collectArchive(func(visit func(archiveEntry) error) error { return walkZip(r, visit) }, scope)
-	case artifactFormatGzip, artifactFormatXz, artifactFormatBzip2:
+	case artifactFormatGzip, artifactFormatXz, artifactFormatBzip2, artifactFormatZstandard:
 		return e.collectCompressed(format, r, name, scope)
 	default:
 		return unsupportedFormatError(format)
@@ -310,8 +310,8 @@ func (e *extraction) discard(r io.Reader, name, scope string) error {
 	return e.ignore().collectFormat(format, reader, name, scope)
 }
 
-// collectCompressed inventories the single payload inside a gzip, xz or bzip2
-// stream, recursing when that payload is an archive.
+// collectCompressed inventories the single payload inside a gzip, xz, bzip2 or
+// zstandard stream, recursing when that payload is an archive.
 func (e *extraction) collectCompressed(format artifactFormat, r io.Reader, name, scope string) error {
 	e.transform(format)
 	if err := e.tracker.enterArchive(); err != nil {
@@ -323,6 +323,7 @@ func (e *extraction) collectCompressed(format artifactFormat, r io.Reader, name,
 	if err != nil {
 		return err
 	}
+	defer decoded.Close()
 	decodedName := name
 	if ext := filepath.Ext(name); slices.Contains(compressedArchiveSuffixes, strings.ToLower(ext)) {
 		decodedName = strings.TrimSuffix(name, ext)
@@ -374,9 +375,6 @@ func (e *extraction) collectCompressed(format artifactFormat, r io.Reader, name,
 			return err
 		}
 		_ = file.Close()
-		if format == artifactFormatZstandard {
-			return unsupportedFormatError(format)
-		}
 		if format == artifactFormatPlain || members.namedExtra {
 			return members.rejectExtraMembers(true)
 		}
@@ -384,18 +382,31 @@ func (e *extraction) collectCompressed(format artifactFormat, r io.Reader, name,
 	return e.collect(decodedPath, decodedName, scope)
 }
 
-// newDecoder returns a reader of the decompressed payload. Gzip also returns
-// its member walker.
-func newDecoder(format artifactFormat, r io.Reader) (io.Reader, *gzipMembers, error) {
+// newDecoder returns a reader of the decompressed payload, which the caller
+// closes. Gzip also returns its member walker.
+func newDecoder(format artifactFormat, r io.Reader) (io.ReadCloser, *gzipMembers, error) {
 	switch format {
 	case artifactFormatGzip:
 		members, err := newGzipMembers(r)
-		return members, members, err
+		if err != nil {
+			return nil, nil, err
+		}
+		return io.NopCloser(members), members, nil
 	case artifactFormatXz:
 		decoded, err := xz.NewReader(r)
-		return decoded, nil, err
+		if err != nil {
+			return nil, nil, err
+		}
+		return io.NopCloser(decoded), nil, nil
+	case artifactFormatZstandard:
+		// A single decoder goroutine keeps reads of r on the caller's.
+		decoded, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil, nil, err
+		}
+		return decoded.IOReadCloser(), nil, nil
 	default:
-		return bzip2.NewReader(r), nil, nil
+		return io.NopCloser(bzip2.NewReader(r)), nil, nil
 	}
 }
 

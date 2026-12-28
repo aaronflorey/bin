@@ -18,6 +18,7 @@ import (
 
 	"github.com/aaronflorey/bin/pkg/completion"
 	"github.com/aaronflorey/bin/pkg/config"
+	"github.com/klauspost/compress/zstd"
 )
 
 func TestSniffArtifactFormat(t *testing.T) {
@@ -1282,7 +1283,7 @@ func TestTarStagesCompletionButNotIgnoredContent(t *testing.T) {
 	}
 }
 
-func TestProcessURLRejectsDuplicateArchiveIdentitiesAndZstandard(t *testing.T) {
+func TestProcessURLRejectsDuplicateArchiveIdentities(t *testing.T) {
 	var archive bytes.Buffer
 	writer := zip.NewWriter(&archive)
 	for _, name := range []string{"bin/tool", `bin\tool`} {
@@ -1297,24 +1298,13 @@ func TestProcessURLRejectsDuplicateArchiveIdentitiesAndZstandard(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, test := range []struct {
-		name string
-		body []byte
-		want error
-	}{
-		{name: "duplicate", body: archive.Bytes(), want: errDuplicateArtifactMember},
-		{name: "zstandard", body: []byte{0x28, 0xb5, 0x2f, 0xfd}, want: errUnsupportedArtifactFormat},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(test.body) }))
-			defer server.Close()
-			f := NewFilter(&FilterOpts{NonInteractive: true})
-			f.repoName = "tool"
-			_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
-			if !errors.Is(err, test.want) {
-				t.Fatalf("ProcessURL() error = %v, want %v", err, test.want)
-			}
-		})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(archive.Bytes()) }))
+	defer server.Close()
+	f := NewFilter(&FilterOpts{NonInteractive: true})
+	f.repoName = "tool"
+	_, err := f.ProcessURL(&FilteredAsset{Name: "tool.zip", URL: server.URL}, "")
+	if !errors.Is(err, errDuplicateArtifactMember) {
+		t.Fatalf("ProcessURL() error = %v, want %v", err, errDuplicateArtifactMember)
 	}
 }
 
@@ -1504,4 +1494,57 @@ func tarPayload(t *testing.T, files map[string]string) []byte {
 func newTestExtraction(t *testing.T, tracker *artifactBudgetTracker, inventory *artifactInventory, root, download string) *extraction {
 	t.Helper()
 	return &extraction{filter: NewFilter(&FilterOpts{NonInteractive: true}), root: root, download: download, tracker: tracker, inventory: inventory}
+}
+
+func TestProcessURLDecodesZstandard(t *testing.T) {
+	fixture := testRunnableFixture("tool")
+	for _, test := range []struct {
+		name, asset string
+		body        []byte
+		budgets     artifactBudgets
+		wantErr     error
+	}{
+		{name: "tar.zst", asset: "tool.tar.zst", body: zstdPayload(t, tarPayload(t, map[string]string{"bin/" + fixture.name: fixture.contents}))},
+		{name: "single file", asset: fixture.name + ".zst", body: zstdPayload(t, []byte(fixture.contents))},
+		{name: "stream named tar.gz", asset: "tool.tar.gz", body: zstdPayload(t, tarPayload(t, map[string]string{"bin/" + fixture.name: fixture.contents}))},
+		{name: "oversized", asset: "tool.zst", body: zstdPayload(t, make([]byte, 4096)), budgets: artifactBudgets{maxDownloadBytes: 1024, maxArchiveEntries: 10, maxEntryBytes: 1024, maxExpandedBytes: 8192, maxNesting: 8}, wantErr: errArtifactLimitExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.budgets != (artifactBudgets{}) {
+				original := artifactProcessingBudgets
+				artifactProcessingBudgets = test.budgets
+				t.Cleanup(func() { artifactProcessingBudgets = original })
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(test.body) }))
+			defer server.Close()
+			f := NewFilter(&FilterOpts{NonInteractive: true})
+			f.repoName = "tool"
+			file, err := f.ProcessURL(&FilteredAsset{Name: test.asset, URL: server.URL}, "")
+			if test.wantErr != nil {
+				if !errors.Is(err, test.wantErr) {
+					t.Fatalf("ProcessURL() error = %v, want %v", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := file.Source.(io.ReadCloser)
+			defer source.Close()
+			content, err := io.ReadAll(source)
+			if err != nil || string(content) != fixture.contents {
+				t.Fatalf("installed content = %q, %v", content, err)
+			}
+		})
+	}
+}
+
+func zstdPayload(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	writer, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	return writer.EncodeAll(payload, nil)
 }

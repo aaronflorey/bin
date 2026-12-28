@@ -18,7 +18,7 @@ import (
 const maxSymlinkTargetBytes = 4096
 
 // ExtractAppBundle unpacks the macOS app archive at archivePath (a tar,
-// optionally gzip, xz or bzip2 compressed, or a ZIP) into the existing
+// optionally gzip, xz, bzip2 or zstandard compressed, or a ZIP) into the existing
 // directory dest and returns the name of its single top-level ".app" bundle.
 //
 // Every member name goes through the same validation as release archives, so
@@ -41,7 +41,7 @@ func ExtractAppBundle(archivePath, dest string) (string, error) {
 		err = walkZip(file, extractor.extract)
 	case artifactFormatTar:
 		err = walkTar(file, extractor.extract)
-	case artifactFormatGzip, artifactFormatXz, artifactFormatBzip2:
+	case artifactFormatGzip, artifactFormatXz, artifactFormatBzip2, artifactFormatZstandard:
 		err = extractor.extractCompressedTar(format, file)
 	default:
 		err = fmt.Errorf("%w: %s is not a tar or zip archive", ErrNoCompatibleFiles, format)
@@ -70,6 +70,7 @@ func (e *bundleExtractor) extractCompressedTar(format artifactFormat, r io.Reade
 	if err != nil {
 		return err
 	}
+	defer decoded.Close()
 	payload := bufio.NewReader(&payloadBudgetReader{reader: decoded, tracker: e.tracker})
 	header, err := payload.Peek(sniffSize)
 	if err != nil && !errors.Is(err, io.EOF) {

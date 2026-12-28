@@ -311,7 +311,7 @@ func releaseAssets(described []describedReleaseAsset) []*Asset {
 }
 
 // installPackagePreferences orders equally compatible packaging, best first.
-var installPackagePreferences = []ReleasePackageFormat{"app-archive", "standalone", "tar.gz", "tar.xz", "gz", "zip"}
+var installPackagePreferences = []ReleasePackageFormat{"app-archive", "standalone", "tar.gz", "tar.xz", "tar.zst", "gz", "zip"}
 
 func (f *Filter) resolveReleaseAssets(as []*Asset, intendedProduct string) ([]*Asset, error) {
 	explicitSelection := f.selectedAsset
@@ -735,7 +735,7 @@ func isSupportedExt(filename string) bool {
 		return true
 	}
 	switch filetype.GetType(ext) {
-	case types.Unknown, matchers.TypeGz, matchers.TypeZip, matchers.TypeXz, matchers.TypeTar, matchers.TypeBz2, matchers.TypeExe:
+	case types.Unknown, matchers.TypeGz, matchers.TypeZip, matchers.TypeXz, matchers.TypeTar, matchers.TypeBz2, matchers.TypeZstd, matchers.TypeExe:
 		return true
 	default:
 		log.Debugf("Filename %s doesn't have a supported extension", filename)
