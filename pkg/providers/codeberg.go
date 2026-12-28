@@ -107,6 +107,7 @@ func codebergReleaseInfo(release *gitea.Release) *ReleaseInfo {
 		URL:         release.HTMLURL,
 		Assets:      releaseAssetNames(release.Attachments, func(a *gitea.Attachment) string { return a.Name }),
 		PublishedAt: codebergPublishedAt(release),
+		Prerelease:  release.IsPrerelease,
 	}
 }
 

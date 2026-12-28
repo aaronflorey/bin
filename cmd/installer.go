@@ -20,7 +20,6 @@ import (
 
 var isPromptInteractive = prompt.IsInteractive
 var confirmPrompt = prompt.Confirm
-var selectPrompt = prompt.Select
 var selectMultiplePrompt = prompt.SelectMultiple
 var commitBinaryTransaction = config.CommitBinaryTransaction
 

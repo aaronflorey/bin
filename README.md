@@ -163,7 +163,7 @@ When a release publishes multiple installable tools, `bin install` now selects b
 - The selected logical tool is persisted and reused by `bin update` and `bin ensure`, so later runs keep fetching the same sibling tool.
 - Alias behavior is supported for repos that publish `*-cli` assets: requesting `weave` can resolve to `weave-cli` when no exact `weave` tool exists, while distinct tools like `weave-driver` remain separate.
 - Downloaded release assets must resolve to a native executable, a shebang script, or an executable archive entry. Libraries, wheels, metadata, and ordinary source files are not installed as binaries.
-- Repositories with multiple release lanes prompt for one lane and fail in non-interactive mode; use an explicit release URL to select a lane.
+- An install without a version tracks the release lane (the tag prefix, such as `v` or `rc`) of the source's latest release, falling back to the newest listed release with an asset for your platform; use an explicit release URL to select another lane.
 
 When installing multiple repos in one command, custom paths are not supported. Use either `bin install <repo> [path]` for a single repo or `bin install <repo>...` for many repos.
 

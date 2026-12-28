@@ -2,33 +2,15 @@ package cmd
 
 import (
 	"errors"
-	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/aaronflorey/bin/pkg/assets"
 	"github.com/aaronflorey/bin/pkg/config"
 	"github.com/aaronflorey/bin/pkg/providers"
+	"github.com/caarlos0/log"
 )
 
 const releaseHistoryPrefixLimit = 10
-
-type releasePrefixOption struct {
-	Prefix    string
-	LatestTag string
-}
-
-func (o releasePrefixOption) String() string {
-	if o.Prefix == "" {
-		return o.LatestTag
-	}
-	return fmt.Sprintf("%s (%s)", o.Prefix, o.LatestTag)
-}
-
-// fetchPrefix is the prefix a fetch request carries to stay in this lane.
-func (o releasePrefixOption) fetchPrefix() string {
-	return providers.ReleaseLanePrefix(o.Prefix)
-}
 
 // laneFetchPrefix is the fetch prefix of the release lane a tag belongs to.
 func laneFetchPrefix(tag string) string {
@@ -50,35 +32,45 @@ func releaseHistory(p providers.Provider, limit int) ([]*providers.ReleaseInfo, 
 	return slices.DeleteFunc(slices.Clone(releases), func(r *providers.ReleaseInfo) bool { return r == nil }), nil
 }
 
-func discoverInstallableReleasePrefixes(url, forcedProvider string, fetchOpts providers.FetchOpts) ([]releasePrefixOption, error) {
+// discoverRelease returns the tag of the release an install without a version
+// fetches: the provider's latest release when that has an asset for this host,
+// else the newest listed release that does, preferring one the provider does
+// not flag as a prerelease. It returns "" when the provider lists no releases
+// or none qualifies.
+func discoverRelease(url, forcedProvider string, fetchOpts providers.FetchOpts) (string, error) {
 	p, err := newProvider(url, forcedProvider)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 
 	history, err := releaseHistory(p, releaseHistoryPrefixLimit)
+	if errors.Is(err, providers.ErrReleaseHistoryUnsupported) {
+		return "", nil
+	}
 	if err != nil {
-		if errors.Is(err, providers.ErrReleaseHistoryUnsupported) {
-			return nil, nil
-		}
-		return nil, err
+		return "", err
 	}
 
-	options := make([]releasePrefixOption, 0)
-	seen := map[string]struct{}{}
-	for _, release := range history {
-		prefix := providers.ReleaseTagPrefix(release.Version)
-		if _, ok := seen[prefix]; ok {
-			continue
-		}
-		if len(compatibleReleaseAssets(release, fetchOpts)) == 0 {
-			continue
-		}
-		seen[prefix] = struct{}{}
-		options = append(options, releasePrefixOption{Prefix: prefix, LatestTag: release.Version})
+	// A source with only prereleases has no latest release, so a failure here
+	// still leaves the history to choose from.
+	latest, err := p.GetLatestVersion()
+	if err != nil {
+		log.Debugf("Could not get the latest release of %s: %v", url, err)
+	} else if latest != nil && len(compatibleReleaseAssets(latest, fetchOpts)) > 0 {
+		return latest.Version, nil
 	}
 
-	return options, nil
+	installable := slices.DeleteFunc(history, func(r *providers.ReleaseInfo) bool {
+		return len(compatibleReleaseAssets(r, fetchOpts)) == 0
+	})
+	if len(installable) == 0 {
+		log.Debugf("No release of %s has an asset for this host", url)
+		return "", nil
+	}
+	if i := slices.IndexFunc(installable, func(r *providers.ReleaseInfo) bool { return !r.Prerelease }); i >= 0 {
+		return installable[i].Version, nil
+	}
+	return installable[0].Version, nil
 }
 
 func compatibleReleaseAssets(release *providers.ReleaseInfo, fetchOpts providers.FetchOpts) []string {
@@ -87,31 +79,4 @@ func compatibleReleaseAssets(release *providers.ReleaseInfo, fetchOpts providers
 		candidates = append(candidates, &assets.Asset{Name: name})
 	}
 	return assets.NewFilter(fetchOpts.FilterOpts()).CompatibleAssets(candidates)
-}
-
-// selectReleasePrefix returns the fetch prefix of the release lane to install.
-// Several lanes need an interactive choice; without one the caller must name a
-// release URL.
-func selectReleasePrefix(options []releasePrefixOption, nonInteractive bool) (string, error) {
-	if len(options) == 1 {
-		return options[0].fetchPrefix(), nil
-	}
-	if nonInteractive || !isPromptInteractive() {
-		lanes := make([]string, 0, len(options))
-		for _, option := range options {
-			lanes = append(lanes, option.LatestTag)
-		}
-		return "", fmt.Errorf("multiple release lanes found: %s (use an explicit release URL)", strings.Join(lanes, ", "))
-	}
-
-	labels := make([]string, 0, len(options))
-	for _, option := range options {
-		labels = append(labels, option.String())
-	}
-
-	selected, err := selectPrompt("Select a release lane to install:", labels)
-	if err != nil {
-		return "", err
-	}
-	return options[selected].fetchPrefix(), nil
 }
