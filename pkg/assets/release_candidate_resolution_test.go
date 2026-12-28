@@ -3,7 +3,6 @@ package assets
 import (
 	"errors"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -31,17 +30,17 @@ func TestResolveReleaseCandidateTargetAndVariantSafety(t *testing.T) {
 		OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"glibc"},
 	}}
 	candidates := []ReleaseCandidate{
-		{ID: "darwin", Product: "tool", Target: ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"amd64"}}},
-		{ID: "musl", Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"x64"}, ABI: []string{"musl"}}},
-		{ID: "avx2", Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"gnu"}, CPUVariant: []string{"avx2"}}},
+		{ID: "tool-darwin", Product: "tool", Target: ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"amd64"}}},
+		{ID: "tool-musl", Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"x64"}, ABI: []string{"musl"}}},
+		{ID: "tool-avx2", Product: "tool", Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}, ABI: []string{"gnu"}, CPUVariant: []string{"avx2"}}},
 	}
 	result, err := resolveReleaseCandidate(candidates, request)
-	if err != nil || result.Candidate.ID != "musl" {
+	if err != nil || result.Candidate.ID != "tool-musl" {
 		t.Fatalf("static musl fallback = %#v, %v", result, err)
 	}
 
-	result, err = resolveReleaseCandidate(append(candidates, ReleaseCandidate{ID: "baseline", Product: "tool", Target: ReleaseTarget{OS: []string{"linux", "linux"}, Architecture: []string{"amd64", "x86_64"}, ABI: []string{"glibc", "gnu"}}}), request)
-	if err != nil || result.Candidate.ID != "baseline" {
+	result, err = resolveReleaseCandidate(append(candidates, ReleaseCandidate{ID: "tool", Product: "tool", Target: ReleaseTarget{OS: []string{"linux", "linux"}, Architecture: []string{"amd64", "x86_64"}, ABI: []string{"glibc", "gnu"}}}), request)
+	if err != nil || result.Candidate.ID != "tool" {
 		t.Fatalf("baseline resolution = %#v, %v", result, err)
 	}
 
@@ -72,14 +71,14 @@ func TestDescribedAppImageImpliesLinuxTarget(t *testing.T) {
 
 func TestResolveReleaseCandidateDeduplicatesFormatPreferences(t *testing.T) {
 	candidates := []ReleaseCandidate{
-		{ID: "archive", Product: "tool", Format: "tar.gz"},
-		{ID: "zip", Product: "tool", Format: "zip"},
+		{ID: "tool.tar.gz", Product: "tool", Format: "tar.gz"},
+		{ID: "tool.zip", Product: "tool", Format: "zip"},
 	}
 	result, err := resolveReleaseCandidate(candidates, releaseCandidateResolutionRequest{
 		Product:            "tool",
 		PackagePreferences: []ReleasePackageFormat{"zip", "ZIP", "tar.gz"},
 	})
-	if err != nil || result.Candidate.ID != "zip" {
+	if err != nil || result.Candidate.ID != "tool.zip" {
 		t.Fatalf("deduplicated format preference = %#v, %v", result, err)
 	}
 }
@@ -251,7 +250,8 @@ func TestARMHostPrefersPlainArmOverRevisions(t *testing.T) {
 	}
 
 	revisionsOnly := []*Asset{{Name: "tool-linux-armv6.tar.gz"}, {Name: "tool-linux-armv7.tar.gz"}}
-	if _, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("tool", revisionsOnly); err == nil || !strings.Contains(err.Error(), "multiple matches") {
-		t.Fatalf("armv6 and armv7 builds only: error = %v, want an ambiguity", err)
+	got, err = NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("tool", revisionsOnly)
+	if err != nil || got.Name != "tool-linux-armv6.tar.gz" {
+		t.Fatalf("armv6 and armv7 builds only: FilterAssets() = %v, %v; want the armv6 build", got, err)
 	}
 }

@@ -58,7 +58,7 @@ var armRevisions = []string{"armv6", "armv6l", "armv7", "armv7l", "armhf", "arme
 
 var (
 	osTable = newAliasTable(
-		aliasGroup{"darwin", []string{"macos", "macosx", "osx", "apple"}},
+		aliasGroup{"darwin", []string{"macos", "macosx", "osx", "mac", "apple"}},
 		aliasGroup{"linux", []string{"linux32", "linux64", "manylinux"}},
 		aliasGroup{"windows", []string{"win", "win32", "win64"}},
 		aliasGroup{"android", nil},
@@ -87,8 +87,8 @@ var (
 		aliasGroup{"loong64", []string{"loongarch64"}},
 	)
 	abiTable = newAliasTable(
-		aliasGroup{"glibc", []string{"gnu"}},
-		aliasGroup{"musl", nil},
+		aliasGroup{"glibc", []string{"gnu", "gnueabi", "gnueabihf"}},
+		aliasGroup{"musl", []string{"musleabi", "musleabihf"}},
 	)
 	cpuVariantTable = newAliasTable(
 		aliasGroup{"avx512", nil},
@@ -115,11 +115,12 @@ func isPlatformToken(token string) bool {
 	return osTable.knows(token) || archTable.knows(token) || abiTable.knows(token) || cpuVariantTable.knows(token)
 }
 
-// isTripleFillerToken reports whether token is the vendor or ABI part of a
-// target triple (x86_64-unknown-linux-gnu, aarch64-pc-windows-msvc) that no
-// table owns because it carries no target fact.
+// isTripleFillerToken reports whether token describes a target without stating
+// a fact a table owns: the vendor or ABI part of a target triple
+// (x86_64-unknown-linux-gnu, aarch64-pc-windows-msvc), or "universal" for a
+// build that runs on every architecture of its operating system.
 func isTripleFillerToken(token string) bool {
-	return token == "unknown" || token == "pc" || token == "msvc"
+	return token == "unknown" || token == "pc" || token == "msvc" || token == "universal"
 }
 
 func isAllDigits(s string) bool {

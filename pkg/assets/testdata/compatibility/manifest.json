@@ -618,8 +618,8 @@
         "asset": "opa_darwin_arm64",
         "executables": [],
         "evidence": "reviewed-real-release-asset",
-        "default_outcome": "ambiguous",
-        "default_reason": "multiple same-target release candidates require explicit selection",
+        "default_outcome": "selected",
+        "default_asset": "opa_darwin_arm64",
         "install_mode": "binary",
         "installed_name": "opa"
       },
@@ -1813,13 +1813,13 @@
       ],
       "expectation": {
         "outcome": "supported",
-        "asset": "hugo_0.172.3_linux-amd64.tar.gz",
+        "asset": "hugo_0.172.3_Linux-64bit.tar.gz",
         "executables": [
           "hugo"
         ],
         "evidence": "reviewed-real-release-archive",
-        "default_outcome": "ambiguous",
-        "default_reason": "multiple same-target release candidates require explicit selection",
+        "default_outcome": "selected",
+        "default_asset": "hugo_0.172.3_Linux-64bit.tar.gz",
         "main_member": "hugo",
         "install_mode": "binary",
         "installed_name": "hugo"

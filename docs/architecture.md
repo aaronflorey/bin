@@ -22,7 +22,7 @@
 
 1. `cmd/root.go` loads config and configures logging.
 2. The command resolves a provider in `pkg/providers`.
-3. The provider resolves compatible products through `pkg/assets`. Metadata, package artifacts, delta patches, and wrong-platform assets are excluded before scoring; ambiguity prompts interactively or fails without a TTY or in non-interactive mode.
+3. The provider picks one compatible asset through `pkg/assets`. Metadata, package artifacts, delta patches, and wrong-platform assets are excluded before scoring; a choice between different tools or CPU variants prompts interactively or fails without a TTY or in non-interactive mode.
 4. Provider-derived executable names are untrusted portable single components: raw names are validated before derivation and final names after it. Archive paths stay relative archive identities until a validated leaf is selected. Release downloads are then validated as compatible native executables, shebang scripts, or Windows batch scripts without being run; the final write path validates bytes again before chmod or replacement.
 5. The command installs, updates, removes, or runs the binary.
 6. The config file is updated with the stable logical command name, raw outer source provenance, and resolved inner archive path when applicable. It also stores optional portable selection intent (logical product, target, and member) so install, update, and ensure retain deliberate choices without treating versioned filenames as constraints. Legacy records without that intent retain compatible behavior; it is derived only from unambiguous artifact facts.

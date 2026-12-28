@@ -76,7 +76,7 @@ func TestReleaseEvidenceReportsTypedAmbiguity(t *testing.T) {
 	if evidence.Release.Selected != "" {
 		t.Fatalf("ambiguous resolution selected %q", evidence.Release.Selected)
 	}
-	assertStringSlice(t, evidence.Release.Ambiguous, []string{"alpha", "beta"})
+	assertStringSlice(t, evidence.Release.Ambiguous, []string{"alpha-linux-amd64", "beta-linux-amd64"})
 	for _, decision := range evidence.Release.Candidates {
 		if decision.Eligible || decision.Selected {
 			t.Fatalf("ambiguous candidate marked resolved: %#v", decision)
@@ -189,7 +189,7 @@ func TestEvidenceFromErrorReportsFilterFailure(t *testing.T) {
 	if evidence.Release.Reason != ReleaseCandidateAmbiguousProduct {
 		t.Fatalf("release reason = %q, want %q", evidence.Release.Reason, ReleaseCandidateAmbiguousProduct)
 	}
-	assertStringSlice(t, evidence.Release.Ambiguous, []string{"alpha", "beta"})
+	assertStringSlice(t, evidence.Release.Ambiguous, []string{"alpha-linux-amd64", "beta-linux-amd64"})
 	if len(evidence.Release.Candidates) != 2 {
 		t.Fatalf("candidate decisions = %d, want described candidates preserved", len(evidence.Release.Candidates))
 	}
@@ -226,12 +226,12 @@ func TestEvidenceFromErrorFallsBackToTypedReasons(t *testing.T) {
 	t.Run("release", func(t *testing.T) {
 		evidence := EvidenceFromError(&ReleaseCandidateResolutionError{
 			Reason:     ReleaseCandidateAmbiguousVariant,
-			Candidates: []string{"alpha", "beta"},
+			Candidates: []string{"alpha-linux-amd64", "beta-linux-amd64"},
 		})
 		if evidence == nil || evidence.Release.Reason != ReleaseCandidateAmbiguousVariant {
 			t.Fatalf("release evidence = %#v", evidence)
 		}
-		assertStringSlice(t, evidence.Release.Ambiguous, []string{"alpha", "beta"})
+		assertStringSlice(t, evidence.Release.Ambiguous, []string{"alpha-linux-amd64", "beta-linux-amd64"})
 	})
 
 	t.Run("persisted", func(t *testing.T) {

@@ -703,9 +703,9 @@ func TestFilterAssetsDoesNotScoreRepeatedTargetAliases(t *testing.T) {
 		{Name: "tool-linux-x86_64-x64-64bit.tar.gz"},
 	}
 	for _, candidates := range [][]*Asset{assets, {assets[1], assets[0]}} {
-		_, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("tool", candidates)
-		if err == nil || !strings.Contains(err.Error(), "multiple matches") {
-			t.Fatalf("FilterAssets error = %v, want an ambiguity", err)
+		result, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets("tool", candidates)
+		if err != nil || result.Name != "tool-linux-amd64.tar.gz" {
+			t.Fatalf("FilterAssets() = %v, %v; want the shorter name", result, err)
 		}
 	}
 }
@@ -807,7 +807,7 @@ func TestCompatibleAssetsRejectsFormatImpliedWrongTargets(t *testing.T) {
 	}
 }
 
-func TestCompatibleAssetsOrdersProductGroupsDeterministically(t *testing.T) {
+func TestCompatibleAssetsOrdersByName(t *testing.T) {
 	useHost(t, testLinuxAMD)
 
 	assets := []*Asset{
@@ -920,6 +920,52 @@ func TestFilterAssetsPrefersCLIProductAlias(t *testing.T) {
 	}
 	if result.Name != "weave-cli-linux-amd64.tar.gz" {
 		t.Fatalf("unexpected selected asset: %s", result.Name)
+	}
+}
+
+func TestFilterAssetsPicksOneReleaseAsset(t *testing.T) {
+	tests := []struct {
+		repo   string
+		assets []string
+		want   string
+		// tied lists the different tools a refusal names.
+		tied []string
+	}{
+		{repo: "hugo", assets: []string{"hugo_extended_withdeploy_0.1_linux-amd64.tar.gz", "hugo_extended_0.1_linux-amd64.tar.gz", "hugo_0.1_linux-amd64.tar.gz"}, want: "hugo_0.1_linux-amd64.tar.gz"},
+		{repo: "opa", assets: []string{"opa_linux_amd64_static", "opa_linux_amd64"}, want: "opa_linux_amd64"},
+		{repo: "xleak", assets: []string{"xleak-x86_64-unknown-linux-gnu-update", "xleak-x86_64-unknown-linux-gnu.tar.xz"}, want: "xleak-x86_64-unknown-linux-gnu.tar.xz"},
+		{repo: "weave", assets: []string{"weave-mcp-linux-amd64.tar.gz", "weave-driver-linux-amd64.tar.gz", "weave-cli-linux-amd64.tar.gz"}, want: "weave-cli-linux-amd64.tar.gz"},
+		{repo: "fuc", assets: []string{"rmz-x86_64-unknown-linux-gnu", "cpz-x86_64-unknown-linux-gnu"}, tied: []string{"cpz-x86_64-unknown-linux-gnu", "rmz-x86_64-unknown-linux-gnu"}},
+		{repo: "oh-my-pi", assets: []string{"omp-darwin-arm64", "omp-linux-arm64", "omp-linux-x64"}, want: "omp-linux-x64"},
+		{repo: "nnn", assets: []string{"nnn-v5.1.tar.gz", "nnn-emoji-static-5.1.x86_64.tar.gz", "nnn-musl-static-5.1.x86_64.tar.gz", "nnn-nerd-static-5.1.x86_64.tar.gz", "nnn-static-5.1.x86_64.tar.gz"}, want: "nnn-static-5.1.x86_64.tar.gz"},
+		{repo: "tool", assets: []string{"tool-1.2.3.tar.gz", "tool_1.2.3_amd64.deb"}, want: "tool_1.2.3_amd64.deb"},
+		{repo: "caam", assets: []string{"caam_1.2.0_linux_x86_64.tar.gz", "caam-linux-amd64.tar.gz"}, want: "caam-linux-amd64.tar.gz"},
+		{repo: "tool", assets: []string{"tool-1.2.3", "install.sh", "tool.ps1", "tool.NOTICE.txt", "tool.xml", "tool.crate", "tool.mcpb", "tool.md"}, want: "tool-1.2.3"},
+		{repo: "tool", assets: []string{"tool.x86_64-unknown-linux-gnu", "install.sh"}, want: "tool.x86_64-unknown-linux-gnu"},
+		{repo: "tool", assets: []string{"tool-1.2.3-linux-amd64-static", "install.sh"}, want: "tool-1.2.3-linux-amd64-static"},
+		{repo: "tool", assets: []string{"tool-1.0.sh"}, want: "tool-1.0.sh"},
+	}
+
+	useHost(t, testLinuxAMD)
+	usePackageManagers(t, "deb")
+	for _, tt := range tests {
+		t.Run(tt.repo+"/"+tt.assets[0], func(t *testing.T) {
+			list := make([]*Asset, 0, len(tt.assets))
+			for _, name := range tt.assets {
+				list = append(list, &Asset{Name: name})
+			}
+			got, err := NewFilter(&FilterOpts{NonInteractive: true}).FilterAssets(tt.repo, list)
+			if tt.tied != nil {
+				var resolutionErr *ReleaseCandidateResolutionError
+				if !errors.As(err, &resolutionErr) || resolutionErr.Reason != ReleaseCandidateAmbiguousProduct || !slices.Equal(resolutionErr.Candidates, tt.tied) {
+					t.Fatalf("FilterAssets() = %v, %v; want ambiguity between %v", got, err, tt.tied)
+				}
+				return
+			}
+			if err != nil || got.Name != tt.want {
+				t.Fatalf("FilterAssets() = %v, %v; want %s", got, err, tt.want)
+			}
+		})
 	}
 }
 

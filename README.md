@@ -152,7 +152,7 @@ jobs:
 
 `bin browse` shows or selects from a provider's recent releases using asset metadata only; it does not download or validate release payloads. See the [CLI reference](docs/cli.md#search-and-browse) for exact-tag selection, non-interactive listing, and provider details.
 
-**Tips**: if `bin` cannot determine the intended product, try `bin install -a` to show all compatible options for the current platform without product scoring.
+**Tips**: if `bin` cannot tell which tool you want, or picks another one, try `bin install -a` to show all compatible options for the current platform without scoring.
 For commands that target managed binaries (for example `update`/`outdated`/`ensure`), you can use a unique prefix (like `uni`) and `bin` will suggest a matching managed name.
 `bin list` shows whether an entry is managed as a direct `binary` or a `system-package:<type>` install.
 
