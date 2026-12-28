@@ -88,6 +88,7 @@ type Filter struct {
 	member          string
 	memberSelected  bool
 	repoName        string
+	promptedUser    bool
 	selectionIntent *config.SelectionDescriptor
 	evidence        *ArtifactEvidence
 }
@@ -225,8 +226,12 @@ func (f *Filter) chooseMatch(labels []string, cause error) (int, error) {
 	if !isInteractive() {
 		return refuse(" without an interactive terminal")
 	}
+	f.promptedUser = true
 	return selectOption("Multiple matches found, please select one:", labels)
 }
+
+// PromptedUser reports whether any choice made by f was put to the user.
+func (f *Filter) PromptedUser() bool { return f.promptedUser }
 
 func (f *Filter) SelectionIntent() *config.SelectionDescriptor {
 	return config.CloneSelectionDescriptor(f.selectionIntent)

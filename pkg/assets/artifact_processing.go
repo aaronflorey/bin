@@ -311,17 +311,30 @@ func (f *Filter) processReleaseArtifact(name, downloadPath, downloadSHA string) 
 	return result, nil
 }
 
+// noRunnablePayloadError marks the failure of an artifact that holds nothing
+// this host can run, as opposed to one whose wanted member could not be picked.
+type noRunnablePayloadError struct{ error }
+
+func (e noRunnablePayloadError) Unwrap() error { return e.error }
+
+// IsNoRunnablePayload reports whether processing failed only because the
+// artifact holds nothing this host can run, so another release asset may work.
+func IsNoRunnablePayload(err error) bool {
+	var target noRunnablePayloadError
+	return errors.As(err, &target)
+}
+
 // selectArtifactPayload resolves the executable inside an inventoried artifact
 // and opens it for the caller.
 func (f *Filter) selectArtifactPayload(result *artifactProcessingResult, downloadSHA string) (*finalFile, error) {
 	inventory := result.inventory
 	if len(inventory.entries) == 0 {
-		return nil, fmt.Errorf("%w: %w", ErrNoCompatibleFiles, archiveMemberResolutionError(ArchiveMemberNoEligible, ""))
+		return nil, noRunnablePayloadError{fmt.Errorf("%w: %w", ErrNoCompatibleFiles, archiveMemberResolutionError(ArchiveMemberNoEligible, ""))}
 	}
 	recordArchiveMemberEligibility(inventory)
 	if bundleName, ok := inventoryAppBundle(inventory); ok && !f.memberSelected && f.opts.allowsKind(KindAppBundle) && f.opts.allowsPackage(systempackage.TypeApp) {
 		if host().OS != "darwin" {
-			return nil, fmt.Errorf("archive contains a macOS app bundle (%s), which is not installable on this host: %w", bundleName, ErrNoCompatibleFiles)
+			return nil, noRunnablePayloadError{fmt.Errorf("archive contains a macOS app bundle (%s), which is not installable on this host: %w", bundleName, ErrNoCompatibleFiles)}
 		}
 		file, err := os.Open(result.download)
 		if err != nil {
@@ -334,7 +347,12 @@ func (f *Filter) selectArtifactPayload(result *artifactProcessingResult, downloa
 	if err != nil {
 		f.recordArchiveFailure(err)
 		if errors.Is(err, ErrNoEligibleArchiveMember) {
-			return nil, fmt.Errorf("%w: %w", ErrNoCompatibleFiles, err)
+			err = fmt.Errorf("%w: %w", ErrNoCompatibleFiles, err)
+			// A recorded member or name can also match nothing in an artifact
+			// that does hold executables.
+			if len(eligibleArchiveMembers(inventory)) == 0 {
+				err = noRunnablePayloadError{err}
+			}
 		}
 		return nil, err
 	}

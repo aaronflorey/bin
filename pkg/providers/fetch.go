@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -90,6 +91,10 @@ func LatestInLane(p Provider, prefix string) (*ReleaseInfo, error) {
 	return newestInLane(releases, func(r *ReleaseInfo) string { return r.Version }, prefix, "provider "+p.GetID())
 }
 
+// maxAssetAttempts caps how many assets of one release are downloaded in search
+// of a runnable payload.
+const maxAssetAttempts = 3
+
 // releaseFetch describes one release's downloadable files for fetchReleaseAsset.
 type releaseFetch struct {
 	// provider and repo label log lines; name is what the asset filter treats as
@@ -108,15 +113,44 @@ type releaseFetch struct {
 }
 
 // fetchReleaseAsset selects the asset matching opts from the release, binds it
-// to a published checksum, and downloads and processes it.
+// to a published checksum, and downloads and processes it. When an asset bin
+// chose holds nothing runnable on this host, it selects again without it.
 func fetchReleaseAsset(opts *FetchOpts, rel releaseFetch) (*File, error) {
-	f := assets.NewFilter(opts.FilterOpts())
-	log.Debugf("Filtering %d %s assets for %s (autoSelect=%q)", len(rel.candidates), rel.provider, rel.repo, opts.AutoSelect)
-	gf, err := f.FilterAssets(rel.name, rel.candidates)
-	if err != nil {
-		log.WithError(err).Debugf("%s asset filtering failed for %s", rel.provider, rel.repo)
-		return nil, err
+	filterOpts := opts.FilterOpts()
+	candidates := rel.candidates
+	var firstErr error
+	for attempt := 1; ; attempt++ {
+		f := assets.NewFilter(filterOpts)
+		log.Debugf("Filtering %d %s assets for %s (autoSelect=%q)", len(candidates), rel.provider, rel.repo, opts.AutoSelect)
+		gf, err := f.FilterAssets(rel.name, candidates)
+		if err != nil {
+			log.WithError(err).Debugf("%s asset filtering failed for %s", rel.provider, rel.repo)
+			return nil, cmp.Or(firstErr, err)
+		}
+
+		file, err := fetchSelectedAsset(opts, rel, f, gf)
+		if err == nil {
+			return file, nil
+		}
+		if !assets.IsNoRunnablePayload(err) {
+			return nil, err
+		}
+		firstErr = cmp.Or(firstErr, err)
+		if attempt == maxAssetAttempts || opts.AutoSelect != "" || f.PromptedUser() {
+			return nil, firstErr
+		}
+
+		log.Infof("%s asset %q holds nothing runnable on this host, trying another", rel.provider, gf.Name)
+		candidates = slices.DeleteFunc(slices.Clone(candidates), func(a *assets.Asset) bool { return a.Name == gf.Name })
+		// The replacement must install the same way as the asset it replaces.
+		next := *filterOpts
+		next.Kinds = []assets.Kind{assets.KindOf(gf.Name)}
+		filterOpts = &next
 	}
+}
+
+// fetchSelectedAsset verifies, downloads and processes the asset f selected.
+func fetchSelectedAsset(opts *FetchOpts, rel releaseFetch, f *assets.Filter, gf *assets.FilteredAsset) (*File, error) {
 	log.Debugf("Selected %s asset %q from %s", rel.provider, gf.Name, rel.repo)
 	gf.ExtraHeaders = maps.Clone(rel.headers)
 
