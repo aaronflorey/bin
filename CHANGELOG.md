@@ -1,5 +1,34 @@
 # Changelog
 
+## [2.10.0](https://github.com/aaronflorey/bin/compare/v2.9.0...v2.10.0) (2026-12-29)
+
+
+### Features
+
+* add --new flag to allow multiple bins in a source ([eb64e19](https://github.com/aaronflorey/bin/commit/eb64e19a4fa4f25f81e14666ae42166a926507b4))
+* add move command ([af0fd2f](https://github.com/aaronflorey/bin/commit/af0fd2f38b980e7176efa041ae7182cf85948b95))
+* **assets:** extract zstandard-compressed artifacts ([cddeb9d](https://github.com/aaronflorey/bin/commit/cddeb9de2c0ca77a03b1d6d5b03f11d13baeca34))
+* improve asset ranking ([0003b55](https://github.com/aaronflorey/bin/commit/0003b550d3574a0e3dbb4e671696b1927c2446b8))
+* offer sudo retries for binary filesystem permission errors ([c3d1736](https://github.com/aaronflorey/bin/commit/c3d173666150ee58b920199c66aae4b27880117c))
+
+
+### Bug Fixes
+
+* **assets:** prefer the asset carrying the full requested name in a tie ([c1290a6](https://github.com/aaronflorey/bin/commit/c1290a63502fa06abd165630f5c78a76f04edcf1))
+* **assets:** prevent empty-token matching panic ([5e55180](https://github.com/aaronflorey/bin/commit/5e5518034237a71908d49a04ea99d99550227565))
+* **assets:** rank and select release assets reliably ([e451a76](https://github.com/aaronflorey/bin/commit/e451a76693ff8c3cfe46e9bc8546f6386d7a0a71))
+* **assets:** rank release assets by name instead of refusing on product names ([4e75302](https://github.com/aaronflorey/bin/commit/4e75302cceb161ba184be8204ab1b363f6dcff5d))
+* **assets:** strip leading platform tokens from sanitized names ([1d80456](https://github.com/aaronflorey/bin/commit/1d80456061df12f10c1b28a1d5fc801a3445eae3))
+* **checksum:** accept a SHA-256 manifest named after the release ([a10e78c](https://github.com/aaronflorey/bin/commit/a10e78cdc2c58f425a71431b7f53b27c746b8c66))
+* detect glibc when musl is also installed ([ecce252](https://github.com/aaronflorey/bin/commit/ecce2521499ea796c5fefd14f19fb1cfe6c8ad7b))
+* ignore nightly build IDs in release variants ([f966119](https://github.com/aaronflorey/bin/commit/f9661190edbf3c514e66c38d22b691d88654d084))
+* **install:** install the latest release instead of asking for a release lane ([d48b08a](https://github.com/aaronflorey/bin/commit/d48b08a21e05eaf604cd8351d37cce270573d238))
+* **install:** resolve app archives and release assets consistently ([aabae47](https://github.com/aaronflorey/bin/commit/aabae47b1c4fee9b099766d819ee6f98d20a79fe))
+* **install:** try the next release asset when the chosen one holds nothing runnable ([b2a85a9](https://github.com/aaronflorey/bin/commit/b2a85a91645791c00b4ee3427430d81da460248e))
+* **move:** close the source before removing it ([84900d3](https://github.com/aaronflorey/bin/commit/84900d319956f0208ecb75c5b0926513ecb2a3a0))
+* reconcile binaries taken over by mise ([2f48321](https://github.com/aaronflorey/bin/commit/2f4832164909d85ddbb131b6b8d27e9743d6e1c1))
+* restore release-please history boundary ([007f666](https://github.com/aaronflorey/bin/commit/007f6660773900dd5f1c16e47b55a042cc470d7e))
+
 ## [2.9.0](https://github.com/aaronflorey/bin/compare/v2.8.0...v2.9.0) (2026-10-20)
 
 
