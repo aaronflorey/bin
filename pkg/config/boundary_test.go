@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +46,8 @@ func TestLoadDropsNullRecords(t *testing.T) {
 	t.Cleanup(func() { cfg = config{} })
 	configPath := filepath.Join(t.TempDir(), "config.json")
 	t.Setenv("BIN_CONFIG", configPath)
-	raw := `{"default_path": "` + t.TempDir() + `", "bins": {"/x/gone": null, "/x/kept": {"path": "/x/kept"}}}`
+	defaultPath, _ := json.Marshal(t.TempDir())
+	raw := `{"default_path": ` + string(defaultPath) + `, "bins": {"/x/gone": null, "/x/kept": {"path": "/x/kept"}}}`
 	if err := os.WriteFile(configPath, []byte(raw), configFileMode); err != nil {
 		t.Fatal(err)
 	}

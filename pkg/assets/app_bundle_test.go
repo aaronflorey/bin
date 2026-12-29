@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -188,11 +189,13 @@ func TestExtractAppBundleFromTarGz(t *testing.T) {
 		t.Fatalf("bundle = %q, want kensaku.app", bundle)
 	}
 	executable := filepath.Join(dest, "kensaku.app", "Contents", "MacOS", "kensaku")
+	// Windows has no executable bits to check.
+	wantExec := runtime.GOOS != "windows"
 	info, err := os.Stat(executable)
-	if err != nil || info.Mode()&0o111 == 0 {
+	if err != nil || wantExec && info.Mode()&0o111 == 0 {
 		t.Fatalf("executable = %v, %v; want an executable file", info, err)
 	}
-	if info, err := os.Stat(filepath.Join(dest, "kensaku.app", "Contents", "Info.plist")); err != nil || info.Mode()&0o111 != 0 {
+	if info, err := os.Stat(filepath.Join(dest, "kensaku.app", "Contents", "Info.plist")); err != nil || wantExec && info.Mode()&0o111 != 0 {
 		t.Fatalf("Info.plist = %v, %v; want a non-executable file", info, err)
 	}
 	if target, err := os.Readlink(filepath.Join(dest, "kensaku.app", "Contents", "Frameworks", "Lib.framework", "Lib")); err != nil || target != "Versions/A/Lib" {
