@@ -3,6 +3,7 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -53,8 +54,8 @@ func TestMoveDirectoryAndFullPathResolveToSameDestination(t *testing.T) {
 			if err != nil || string(content) != "bat-content" {
 				t.Fatalf("destination content = %q, %v", content, err)
 			}
-			info, _ := os.Stat(want)
-			if info.Mode().Perm() != 0o750 {
+			// Windows has no permission bits to carry over.
+			if info, _ := os.Stat(want); runtime.GOOS != "windows" && info.Mode().Perm() != 0o750 {
 				t.Fatalf("destination mode = %v, want 0750", info.Mode().Perm())
 			}
 			if _, err := os.Lstat(source); !os.IsNotExist(err) {
