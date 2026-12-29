@@ -207,6 +207,9 @@ func selectEligibleReleaseCandidate(candidates []ReleaseCandidate, request relea
 		return nil, releaseCandidateResolutionError(ReleaseCandidateAmbiguousVariant, "", candidateIDs(eligible))
 	}
 	slices.SortFunc(eligible, func(a, b ReleaseCandidate) int {
+		if left, right := missingNameTokens(a.ID, request.IntendedName), missingNameTokens(b.ID, request.IntendedName); left != right {
+			return left - right
+		}
 		if left, right := packagePreference(a.Format, request.PackagePreferences), packagePreference(b.Format, request.PackagePreferences); left != right {
 			return left - right
 		}
@@ -261,6 +264,15 @@ func extraNameTokens(assetName, intendedName string) []string {
 	}
 	slices.Sort(extra)
 	return slices.Compact(extra)
+}
+
+// missingNameTokens counts the tokens of the intended name that an asset name
+// lacks, so that the full name beats an alias of it such as "tool-cli".
+func missingNameTokens(assetName, intendedName string) int {
+	stem, _ := splitPackagingSuffix(strings.ToLower(normalizedAssetBasename(assetName)))
+	tokens, _ := splitName(stem, nameDelimiters)
+	expected, _ := splitName(intendedName, "-_.")
+	return len(slices.DeleteFunc(expected, func(token string) bool { return slices.Contains(tokens, token) }))
 }
 
 // isReleaseFactToken reports whether a lowercase name token states a version

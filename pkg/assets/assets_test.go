@@ -939,6 +939,7 @@ func TestFilterAssetsPicksOneReleaseAsset(t *testing.T) {
 		{repo: "oh-my-pi", assets: []string{"omp-darwin-arm64", "omp-linux-arm64", "omp-linux-x64"}, want: "omp-linux-x64"},
 		{repo: "nnn", assets: []string{"nnn-v5.1.tar.gz", "nnn-emoji-static-5.1.x86_64.tar.gz", "nnn-musl-static-5.1.x86_64.tar.gz", "nnn-nerd-static-5.1.x86_64.tar.gz", "nnn-static-5.1.x86_64.tar.gz"}, want: "nnn-static-5.1.x86_64.tar.gz"},
 		{repo: "tool", assets: []string{"tool-1.2.3.tar.gz", "tool_1.2.3_amd64.deb"}, want: "tool_1.2.3_amd64.deb"},
+		{repo: "tool-gui", assets: []string{"tool-cli-linux-amd64.tar.gz", "tool-gui-linux-amd64.tar.gz"}, want: "tool-gui-linux-amd64.tar.gz"},
 		{repo: "caam", assets: []string{"caam_1.2.0_linux_x86_64.tar.gz", "caam-linux-amd64.tar.gz"}, want: "caam-linux-amd64.tar.gz"},
 		{repo: "tool", assets: []string{"tool-1.2.3", "install.sh", "tool.ps1", "tool.NOTICE.txt", "tool.xml", "tool.crate", "tool.mcpb", "tool.md"}, want: "tool-1.2.3"},
 		{repo: "tool", assets: []string{"tool.x86_64-unknown-linux-gnu", "install.sh"}, want: "tool.x86_64-unknown-linux-gnu"},
