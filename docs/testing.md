@@ -108,6 +108,17 @@ it is a rotation aid rather than a permanent ledger; the checked-in manifest is
 the durable pinned corpus. Keep live provider availability separate from the
 deterministic PR and release gates.
 
+The `selection-eval` job measures asset selection on releases the pinned corpus
+does not hold. `.github/scripts/release-sample.mjs` samples the latest releases
+of repositories returned by GitHub search, and `TestSelectionEval` compares the
+resolver with an independent name scorer for Linux amd64 and arm64, macOS arm64,
+and Windows amd64. A target fails when the resolver refuses enough of the
+releases the scorer can resolve to leave its resolved share below
+`BIN_SELECTION_MIN_RESOLVED` percent (default 90). Run it with
+`GITHUB_TOKEN="$(gh auth token)" mise run selection-eval`. `differs` lines, where
+the two picked different assets, do not fail the test; review them for wrong
+selections.
+
 The installer script (`install.sh`) always installs the latest published
 release, so its smoke test (`.github/workflows/install-script.yml`) runs when the
 script changes and after each release has finished uploading assets.

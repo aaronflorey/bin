@@ -38,10 +38,10 @@ func TestKensakuReleaseSelectsAcrossKinds(t *testing.T) {
 		managers []string
 		// all lists every compatible candidate with its kind, as --all prompts.
 		all []string
-		// defaultPick is the asset a plain install selects, "" when it is ambiguous.
+		// defaultPick is the asset a plain install selects.
 		defaultPick string
 		// preferredPick is the asset --prefer-system-package selects; empty
-		// means the choice is the plain install's, ambiguous or not.
+		// means the choice is the plain install's.
 		preferredPick string
 		// preferredAmbiguous marks several system packages that tie, so the
 		// non-interactive choice is refused.
@@ -70,6 +70,7 @@ func TestKensakuReleaseSelectsAcrossKinds(t *testing.T) {
 			all: []string{
 				"install.ps1", "install.sh", "kensaku-cli-windows-x86_64.exe", "kensaku-portable-1.0.20-x64.zip", "kensaku_1.0.20_x64-setup.exe",
 			},
+			defaultPick: "kensaku-cli-windows-x86_64.exe",
 		},
 	}
 

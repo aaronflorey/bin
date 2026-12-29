@@ -149,6 +149,7 @@ func githubReleaseInfo(release *github.RepositoryRelease) *ReleaseInfo {
 		URL:         release.GetHTMLURL(),
 		Assets:      githubReleaseAssets(release),
 		PublishedAt: release.PublishedAt.GetTime(),
+		Prerelease:  release.GetPrerelease(),
 	}
 }
 

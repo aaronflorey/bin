@@ -16,7 +16,7 @@
 
 ## Common behaviors
 
-- Asset selection is shared across providers. It filters foreign targets and unsupported artifact shapes, prefers an explicitly requested or stored product, and prompts or fails when multiple products remain.
+- Asset selection is shared across providers. It filters foreign targets and unsupported artifact shapes, keeps a stored product, picks the names closest to the requested one, and prompts or fails when different tools remain equally close.
 - `--all` skips product scoring but still lists only compatible candidates. `--select` selects an exact candidate before ranking but cannot bypass downloaded executable validation.
 - Release downloads are inspected without execution. Native executables, shebang scripts, and executable archive entries are accepted; shared libraries, language packages, metadata, and ordinary files are rejected.
 - For macOS GUI app releases on GitHub that publish `.dmg` assets, prefer `bin install --system-package --package-type dmg github.com/getpaseo/paseo Paseo`; non-Windows installs do not treat Windows `.exe` assets as valid binary fallbacks.

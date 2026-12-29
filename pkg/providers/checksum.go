@@ -142,8 +142,10 @@ func checksumAssetApplicability(checksumName, target string) (applicable, unsupp
 	return false, false
 }
 
+// isNamedSHA256Manifest reports whether a lowercase manifest name states
+// SHA-256, which GNU records themselves do not.
 func isNamedSHA256Manifest(name string) bool {
-	return strings.Contains(name, "sha256sum") || strings.Contains(name, "checksums.sha256")
+	return strings.HasSuffix(name, ".sha256") || strings.Contains(name, "sha256sum") || strings.Contains(name, "checksums.sha256")
 }
 
 // otherAlgorithmChecksumName matches a name that states a hash algorithm other

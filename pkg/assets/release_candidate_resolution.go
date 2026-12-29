@@ -31,8 +31,7 @@ const (
 )
 
 // ReleaseCandidateResolutionError supports errors.Is as well as reason-based
-// branching. Candidates are sorted candidate IDs, or product IDs for
-// ambiguous_product.
+// branching. Candidates are sorted candidate IDs.
 type ReleaseCandidateResolutionError struct {
 	Reason     ReleaseCandidateResolutionReason
 	Selection  string
@@ -126,7 +125,11 @@ type ReleaseCandidate struct {
 // releaseCandidateResolutionRequest describes an intended product and target.
 // PackagePreferences are considered only after all compatibility checks.
 type releaseCandidateResolutionRequest struct {
-	Product            string
+	// Product, when set, excludes every other product.
+	Product string
+	// IntendedName is the lowercase name the user is after. It only ranks:
+	// candidates adding the least to it win.
+	IntendedName       string
 	Target             ReleaseTarget
 	PackagePreferences []ReleasePackageFormat
 	// KindPreferences lists the kinds best first. Only the best kind that has
@@ -154,20 +157,13 @@ func resolveReleaseCandidate(candidates []ReleaseCandidate, request releaseCandi
 		return nil, releaseCandidateResolutionError(ReleaseCandidateNoEligible, "", nil)
 	}
 
-	products := groupReleaseCandidatesByProduct(candidates)
-	product := canonicalProduct(request.Product)
-	if product == "" {
-		if len(products) != 1 {
-			return nil, releaseCandidateResolutionError(ReleaseCandidateAmbiguousProduct, "", slices.Sorted(maps.Keys(products)))
-		}
-		for product = range products {
+	if product := canonicalProduct(request.Product); product != "" {
+		candidates = slices.DeleteFunc(slices.Clone(candidates), func(c ReleaseCandidate) bool { return canonicalProduct(c.Product) != product })
+		if len(candidates) == 0 {
+			return nil, releaseCandidateResolutionError(ReleaseCandidateNoEligible, request.Product, nil)
 		}
 	}
-	productCandidates := products[product]
-	if len(productCandidates) == 0 {
-		return nil, releaseCandidateResolutionError(ReleaseCandidateNoEligible, request.Product, nil)
-	}
-	return selectEligibleReleaseCandidate(productCandidates, request)
+	return selectEligibleReleaseCandidate(candidates, request)
 }
 
 func resolveExplicitReleaseCandidate(candidates []ReleaseCandidate, request releaseCandidateResolutionRequest) (*releaseCandidateResolution, error) {
@@ -196,6 +192,13 @@ func selectEligibleReleaseCandidate(candidates []ReleaseCandidate, request relea
 	if len(eligible) == 0 {
 		return nil, releaseCandidateResolutionError(ReleaseCandidateIncompatible, request.ExplicitID, candidateIDs(candidates))
 	}
+	// A candidate naming this platform beats one naming none, such as a source
+	// archive.
+	eligible = mostSpecific(eligible, func(candidate ReleaseCandidate) int { return min(releaseSpecificity(candidate, false), 1) })
+	eligible, sameTool := preferFewestExtraTokens(eligible, request.IntendedName)
+	if !sameTool {
+		return nil, releaseCandidateResolutionError(ReleaseCandidateAmbiguousProduct, "", candidateIDs(eligible))
+	}
 	eligible = preferKind(eligible, request.KindPreferences)
 	eligible = preferExactABI(eligible, request.Target.ABI)
 	eligible = mostSpecific(eligible, func(candidate ReleaseCandidate) int { return releaseSpecificity(candidate, true) })
@@ -204,15 +207,78 @@ func selectEligibleReleaseCandidate(candidates []ReleaseCandidate, request relea
 		return nil, releaseCandidateResolutionError(ReleaseCandidateAmbiguousVariant, "", candidateIDs(eligible))
 	}
 	slices.SortFunc(eligible, func(a, b ReleaseCandidate) int {
+		if left, right := missingNameTokens(a.ID, request.IntendedName), missingNameTokens(b.ID, request.IntendedName); left != right {
+			return left - right
+		}
 		if left, right := packagePreference(a.Format, request.PackagePreferences), packagePreference(b.Format, request.PackagePreferences); left != right {
 			return left - right
 		}
-		if a.Format != b.Format {
-			return strings.Compare(string(a.Format), string(b.Format))
+		if len(a.ID) != len(b.ID) {
+			return len(a.ID) - len(b.ID)
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
 	return &releaseCandidateResolution{Candidate: eligible[0], EligibleCandidates: eligible}, nil
+}
+
+// preferFewestExtraTokens keeps the candidates whose names add the fewest
+// tokens to the intended name. sameTool is false when the kept candidates add
+// different tokens, which makes them different tools.
+func preferFewestExtraTokens(candidates []ReleaseCandidate, intendedName string) (kept []ReleaseCandidate, sameTool bool) {
+	var keptTokens []string
+	fewest := -1
+	for _, candidate := range candidates {
+		tokens := extraNameTokens(candidate.ID, intendedName)
+		switch {
+		case fewest < 0 || len(tokens) < fewest:
+			fewest, keptTokens, sameTool = len(tokens), tokens, true
+			kept = []ReleaseCandidate{candidate}
+		case len(tokens) == fewest:
+			sameTool = sameTool && slices.Equal(tokens, keptTokens)
+			kept = append(kept, candidate)
+		}
+	}
+	return kept, sameTool
+}
+
+// extraNameTokens returns, sorted and without repeats, the tokens of an asset
+// name that state neither its version, target or packaging nor the intended
+// name. "cli" is neutral: it names no separate tool.
+func extraNameTokens(assetName, intendedName string) []string {
+	stem, _ := splitPackagingSuffix(strings.ToLower(normalizedAssetBasename(assetName)))
+	expected, _ := splitName(intendedName, "-_.")
+	expected = append(expected, "cli")
+	// Split at dots only after whole versions ("beta.1") are recognised.
+	parts, _ := splitName(stem, "-_")
+	var extra []string
+	for _, part := range parts {
+		if isVersionToken(part) || joinsVersionAndTarget(part) {
+			continue
+		}
+		tokens, _ := splitName(part, nameDelimiters)
+		for _, token := range tokens {
+			if !isReleaseFactToken(token) && !slices.Contains(expected, token) {
+				extra = append(extra, token)
+			}
+		}
+	}
+	slices.Sort(extra)
+	return slices.Compact(extra)
+}
+
+// missingNameTokens counts the tokens of the intended name that an asset name
+// lacks, so that the full name beats an alias of it such as "tool-cli".
+func missingNameTokens(assetName, intendedName string) int {
+	stem, _ := splitPackagingSuffix(strings.ToLower(normalizedAssetBasename(assetName)))
+	tokens, _ := splitName(stem, nameDelimiters)
+	expected, _ := splitName(intendedName, "-_.")
+	return len(slices.DeleteFunc(expected, func(token string) bool { return slices.Contains(tokens, token) }))
+}
+
+// isReleaseFactToken reports whether a lowercase name token states a version
+// or target rather than naming anything.
+func isReleaseFactToken(token string) bool {
+	return isVersionToken(token) || isPlatformToken(token) || isTripleFillerToken(token)
 }
 
 // preferKind keeps the candidates of the best-ranked kind present.
@@ -396,15 +462,6 @@ func packagePreference(format ReleasePackageFormat, preferences []ReleasePackage
 		return index
 	}
 	return len(preferences)
-}
-
-func groupReleaseCandidatesByProduct(candidates []ReleaseCandidate) map[string][]ReleaseCandidate {
-	products := make(map[string][]ReleaseCandidate)
-	for _, candidate := range candidates {
-		product := canonicalProduct(candidate.Product)
-		products[product] = append(products[product], candidate)
-	}
-	return products
 }
 
 func candidateIDs(candidates []ReleaseCandidate) []string {

@@ -188,6 +188,13 @@ func TestGitHubFetchApplicableAndUnrelatedSidecarFailures(t *testing.T) {
 			sidecarContents: "not a checksum", wantFailureReason: checksumParsingFailure,
 		},
 		{
+			name: "release-named sidecar digest mismatch",
+			assets: func(serverURL string) []map[string]string {
+				return []map[string]string{{"name": assetName, "url": serverURL + "/asset"}, {"name": "release.sha256", "url": serverURL + "/sidecar"}}
+			},
+			sidecarContents: strings.Repeat("a", 64) + "  " + assetName + "\n", wantFailureReason: checksumMismatchFailure,
+		},
+		{
 			name: "unrelated failing sidecar is ignored",
 			assets: func(serverURL string) []map[string]string {
 				return []map[string]string{{"name": assetName, "url": serverURL + "/asset"}, {"name": "other.sha256", "url": serverURL + "/sidecar"}}

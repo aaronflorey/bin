@@ -68,12 +68,12 @@ func moveBinary(bins map[string]*config.Binary, name, target string) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-
 	fs := binfs.New(false)
 	staged, err := fs.Stage(destination, file, func(stagePath string) error {
 		return os.Chmod(stagePath, info.Mode().Perm())
 	})
+	// Windows cannot remove the source below while it is open.
+	_ = file.Close()
 	if err != nil {
 		return fmt.Errorf("error moving binary: %w", err)
 	}

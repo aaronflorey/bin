@@ -156,7 +156,7 @@ func TestResolvePersistedSelectionPrefersArchiveForPersistedMember(t *testing.T)
 	}
 }
 
-func TestPersistedMemberPreferenceDoesNotTreatDMGOrZstandardAsMemberArchives(t *testing.T) {
+func TestPersistedMemberPreferenceRanksOnlyMemberArchives(t *testing.T) {
 	dmg := describeReleaseCandidate(&Asset{Name: "tool-macos-arm64.dmg"}, "tool")
 	resolved, err := resolvePersistedSelection([]ReleaseCandidate{dmg}, releaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"darwin"}, Architecture: []string{"arm64"}}}, &config.SelectionDescriptor{LogicalProduct: "tool", Target: &config.SelectionTarget{OS: "darwin", Architecture: "arm64"}})
 	if err != nil || resolved.Candidate.ID != dmg.ID {
@@ -168,7 +168,7 @@ func TestPersistedMemberPreferenceDoesNotTreatDMGOrZstandardAsMemberArchives(t *
 		describeReleaseCandidate(&Asset{Name: "tool-linux-amd64.tar.zst"}, "tool"),
 	}
 	resolved, err = resolvePersistedSelection(candidates, releaseCandidateResolutionRequest{Target: ReleaseTarget{OS: []string{"linux"}, Architecture: []string{"amd64"}}, PackagePreferences: []ReleasePackageFormat{"standalone"}}, &config.SelectionDescriptor{LogicalProduct: "tool", ArchiveMember: "bin/tool"})
-	if err != nil || resolved.Candidate.ID != "tool-linux-amd64" {
+	if err != nil || resolved.Candidate.ID != "tool-linux-amd64.tar.zst" {
 		t.Fatalf("zstandard preference = %#v, %v", resolved, err)
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -18,6 +17,7 @@ import (
 	"github.com/aaronflorey/bin/pkg/digest"
 	"github.com/aaronflorey/bin/pkg/prompt"
 	"github.com/aaronflorey/bin/pkg/spinner"
+	"github.com/aaronflorey/bin/pkg/systempackage"
 	"github.com/caarlos0/log"
 	"github.com/cheggaaa/pb/v3"
 	"github.com/h2non/filetype"
@@ -88,6 +88,7 @@ type Filter struct {
 	member          string
 	memberSelected  bool
 	repoName        string
+	promptedUser    bool
 	selectionIntent *config.SelectionDescriptor
 	evidence        *ArtifactEvidence
 }
@@ -225,8 +226,12 @@ func (f *Filter) chooseMatch(labels []string, cause error) (int, error) {
 	if !isInteractive() {
 		return refuse(" without an interactive terminal")
 	}
+	f.promptedUser = true
 	return selectOption("Multiple matches found, please select one:", labels)
 }
+
+// PromptedUser reports whether any choice made by f was put to the user.
+func (f *Filter) PromptedUser() bool { return f.promptedUser }
 
 func (f *Filter) SelectionIntent() *config.SelectionDescriptor {
 	return config.CloneSelectionDescriptor(f.selectionIntent)
@@ -254,11 +259,18 @@ type describedReleaseAsset struct {
 
 func (f *Filter) describeReleaseAssets(as []*Asset, intendedProduct string) []describedReleaseAsset {
 	as = filterInstallableAssets(f.opts, as)
+	// A name only has to look like an executable when there is a choice to get
+	// wrong: not for a lone asset, nor when the user chooses or an earlier
+	// install already did.
+	admits := isSupportedExt
+	if len(as) > 1 && f.selectedAsset == "" && !f.opts.SkipScoring && f.opts.SelectionIntent == nil {
+		admits = hasExecutableNameShape
+	}
 	described := make([]describedReleaseAsset, 0, len(as))
 	for _, asset := range as {
 		// System packages were already matched to the requested type.
 		kind, _, _ := classifyAssetForFilter(f.opts, asset.Name)
-		if kind != KindBinary || isSupportedExt(asset.Name) {
+		if kind != KindBinary || admits(asset.Name) {
 			candidate := describeReleaseCandidate(asset, intendedProduct)
 			if kind == KindAppBundle && KindOf(asset.Name) == KindBinary {
 				candidate.Kind = KindAppBundle
@@ -299,10 +311,11 @@ func releaseAssets(described []describedReleaseAsset) []*Asset {
 }
 
 // installPackagePreferences orders equally compatible packaging, best first.
-var installPackagePreferences = []ReleasePackageFormat{"app-archive", "standalone", "tar.gz", "tar.xz", "gz", "zip"}
+var installPackagePreferences = []ReleasePackageFormat{"app-archive", "standalone", "tar.gz", "tar.xz", "tar.zst", "gz", "zip"}
 
 func (f *Filter) resolveReleaseAssets(as []*Asset, intendedProduct string) ([]*Asset, error) {
 	explicitSelection := f.selectedAsset
+	intendedName := strings.ToLower(intendedProduct)
 	intendedProduct = releaseProduct(intendedProduct)
 	described := f.describeReleaseAssets(as, intendedProduct)
 	if explicitSelection == "" && f.opts.SkipScoring && f.opts.SelectionIntent == nil {
@@ -311,6 +324,7 @@ func (f *Filter) resolveReleaseAssets(as []*Asset, intendedProduct string) ([]*A
 	candidates := releaseCandidates(described)
 	byID := describedByCandidateID(described)
 	request := releaseCandidateResolutionRequest{
+		IntendedName:       intendedName,
 		Target:             host().target(),
 		PackagePreferences: installPackagePreferences,
 		KindPreferences:    kindRanking(f.opts.PreferSystemPackage),
@@ -323,8 +337,6 @@ func (f *Filter) resolveReleaseAssets(as []*Asset, intendedProduct string) ([]*A
 				break
 			}
 		}
-	} else if hasReleaseProduct(candidates, intendedProduct) {
-		request.Product = intendedProduct
 	}
 	resolution, err := resolvePersistedSelection(candidates, request, f.opts.SelectionIntent)
 	if err != nil {
@@ -338,10 +350,15 @@ func (f *Filter) resolveReleaseAssets(as []*Asset, intendedProduct string) ([]*A
 		return nil, fmt.Errorf("%w: Could not find any compatible files: %w", ErrNoCompatibleFiles, err)
 	}
 	f.recordReleaseResolution(candidates, resolution)
-	var assets []*Asset
-	for _, candidate := range resolution.EligibleCandidates {
-		if asset, ok := byID[candidate.ID]; ok && candidate.Format == resolution.Candidate.Format {
-			assets = append(assets, asset.asset)
+	chosen := resolution.Candidate
+	assets := []*Asset{byID[chosen.ID].asset}
+	// Packages for different package managers are not interchangeable, so a
+	// tie between them is left to the user.
+	if packageType, ok := systempackage.DetectType(chosen.ID); ok {
+		for _, candidate := range resolution.EligibleCandidates[1:] {
+			if other, ok := systempackage.DetectType(candidate.ID); ok && other != packageType {
+				assets = append(assets, byID[candidate.ID].asset)
+			}
 		}
 	}
 	return assets, nil
@@ -350,39 +367,24 @@ func (f *Filter) resolveReleaseAssets(as []*Asset, intendedProduct string) ([]*A
 // currentTargetReleaseAssets returns the assets that can run on this host,
 // ordered by name.
 func currentTargetReleaseAssets(described []describedReleaseAsset) []*Asset {
+	return releaseAssets(currentTargetDescribed(described))
+}
+
+func currentTargetDescribed(described []describedReleaseAsset) []describedReleaseAsset {
 	target := host().target()
 	compatible := slices.DeleteFunc(slices.Clone(described), func(asset describedReleaseAsset) bool {
 		return !candidateMatchesReleaseTarget(asset.candidate, target)
 	})
 	slices.SortFunc(compatible, func(a, b describedReleaseAsset) int { return strings.Compare(a.candidate.ID, b.candidate.ID) })
-	return releaseAssets(compatible)
+	return compatible
 }
 
 func (f *Filter) resolveCompatibleReleaseAssets(as []*Asset) ([]*Asset, error) {
 	if f.selectedAsset != "" {
 		return f.resolveReleaseAssets(as, "")
 	}
-	described := f.describeReleaseAssets(as, "")
-	byID := describedByCandidateID(described)
-	groups := groupReleaseCandidatesByProduct(releaseCandidates(described))
-	request := releaseCandidateResolutionRequest{Target: host().target()}
-	var resolved []describedReleaseAsset
-	for _, product := range slices.Sorted(maps.Keys(groups)) {
-		request.Product = product
-		result, err := resolveReleaseCandidate(groups[product], request)
-		if err != nil {
-			log.Debugf("No compatible asset for product %q: %v", product, err)
-			continue
-		}
-		for _, candidate := range result.EligibleCandidates {
-			if asset, ok := byID[candidate.ID]; ok {
-				resolved = append(resolved, asset)
-			}
-		}
-	}
-	assets := releaseAssets(mostSpecific(resolved, func(asset describedReleaseAsset) int { return releaseSpecificity(asset.candidate, false) }))
-	slices.SortFunc(assets, func(a, b *Asset) int { return strings.Compare(a.Name, b.Name) })
-	return assets, nil
+	compatible := currentTargetDescribed(f.describeReleaseAssets(as, ""))
+	return releaseAssets(mostSpecific(compatible, func(asset describedReleaseAsset) int { return releaseSpecificity(asset.candidate, false) })), nil
 }
 
 func hasReleaseProduct(candidates []ReleaseCandidate, product string) bool {
@@ -733,12 +735,31 @@ func isSupportedExt(filename string) bool {
 		return true
 	}
 	switch filetype.GetType(ext) {
-	case types.Unknown, matchers.TypeGz, matchers.TypeZip, matchers.TypeXz, matchers.TypeTar, matchers.TypeBz2, matchers.TypeExe:
+	case types.Unknown, matchers.TypeGz, matchers.TypeZip, matchers.TypeXz, matchers.TypeTar, matchers.TypeBz2, matchers.TypeZstd, matchers.TypeExe:
 		return true
 	default:
 		log.Debugf("Filename %s doesn't have a supported extension", filename)
 		return false
 	}
+}
+
+// hasExecutableNameShape reports whether a name looks like an executable or
+// its packaging: a packaging or archive suffix, no extension, or a final dot
+// that belongs to a version or target ("tool-1.2.3", "tool-1.2.3-linux-amd64",
+// "tool.x86_64-unknown-linux-gnu") rather than starting an extension.
+func hasExecutableNameShape(filename string) bool {
+	lower := strings.ToLower(normalizedAssetBasename(filename))
+	if looksLikeLibrary(lower) {
+		return false
+	}
+	if _, suffix := splitPackagingSuffix(lower); suffix != "" {
+		return true
+	}
+	ext := filepath.Ext(lower)
+	if ext == "" || strings.ContainsAny(ext, "-_") || host().isWindows() && (ext == ".bat" || ext == ".cmd") {
+		return true
+	}
+	return isReleaseFactToken(ext[1:])
 }
 
 const maxSummaryEntries = 50

@@ -217,7 +217,7 @@ func isArchiveAsset(name string) bool {
 
 // memberArchiveFormats lists the archive formats whose members can be
 // selected, in order of preference.
-var memberArchiveFormats = []ReleasePackageFormat{"tar.gz", "tar.xz", "tar.bz2", "tar", "tgz", "zip"}
+var memberArchiveFormats = []ReleasePackageFormat{"tar.gz", "tar.xz", "tar.bz2", "tar.zst", "tar", "tgz", "zip"}
 
 func isMemberArchiveAsset(name string) bool {
 	return slices.Contains(memberArchiveFormats, ReleasePackageFormat(releaseAssetFormat(normalizedAssetBasename(name))))

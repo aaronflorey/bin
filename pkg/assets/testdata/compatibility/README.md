@@ -8,11 +8,10 @@ The manifest contains 50 repositories: 20 known cases, 15 independently selected
 
 | Final reviewed outcome | Cases |
 | --- | ---: |
-| Expected default selection | 46 |
-| Expected ambiguity, resolved with `--select` | 2 |
+| Expected default selection | 48 |
 | Expected refusal because the release has no installable payload | 2 |
 
-The two ambiguous defaults are Hugo and OPA. Vault's pinned release has no assets, and Helm's pinned release contains only signatures and checksum sidecars. Those refusals are expected outcomes.
+Vault's pinned release has no assets, and Helm's pinned release contains only signatures and checksum sidecars. Those refusals are expected outcomes.
 
 | Target | Cases | Packaging patterns in this target |
 | --- | ---: | --- |
@@ -35,7 +34,7 @@ The three other first-batch outcomes were reviewed separately: Hugo and OPA were
 
 The first blind run selected the expected result for 12 of 13 downloadable cases. Starship preferred the macOS `.pkg` over the reviewed tarball, exposing package preference leaking into the default CLI choice. Helm was the expected no-payload refusal. The initial LocalSend expectation was incorrect because it assumed there was no macOS CLI. Review found that the explicit arm-64 CLI request was refused as incompatible while default selection chose the DMG. After correcting the expectation and alias handling, default selection chose the CLI, and `--system-package --package-type=dmg` selected the DMG. All 14 supported held-back cases then passed. Helm remained an expected refusal.
 
-Across all 50 pinned expectations, the final reviewed results are 46 correct default selections, two ambiguities resolved with `--select`, and two expected no-payload refusals. No wrong selection or unsafe acceptance was observed in these replay checks.
+Across all 50 pinned expectations, the final reviewed results are 48 correct default selections and two expected no-payload refusals. No wrong selection or unsafe acceptance was observed in these replay checks.
 
 ## Additional artifact and lifecycle checks
 

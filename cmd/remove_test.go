@@ -357,8 +357,8 @@ func TestRemoveCleansOwnedCompletions(t *testing.T) {
 
 func TestRemoveWarnsAndForgetsOwnershipWhenCompletionCleanupFails(t *testing.T) {
 	holdNewProvider(t)
-	if os.Geteuid() == 0 {
-		t.Skip("directory permissions do not stop root from removing the completion")
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("directory permissions do not stop root, or anyone on Windows, from removing the completion")
 	}
 	installDir := setupTestConfig(t)
 	binaryPath, destination := setupOwnedCompletionRemoval(t, installDir, []byte("completion"))

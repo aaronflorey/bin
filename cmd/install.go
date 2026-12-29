@@ -226,12 +226,13 @@ func (root *installCmd) installTarget(cmd *cobra.Command, target installTarget) 
 	log.Debugf("Install target %q resolved to path %q (system-package=%t)", resolved.url, resolvedPath, root.opts.systemPackage)
 
 	if resolved.requestedVersion == "" {
-		prefix, err := discoverReleasePrefix(resolved, root.opts.provider, root.opts.nonInteractive)
+		tag, err := discoverRelease(resolved.url, root.opts.provider, resolved.fetchOpts)
 		if err != nil {
 			return err
 		}
-		if prefix != "" {
-			resolved.fetchOpts.ReleaseTagPrefix = prefix
+		if tag != "" {
+			resolved.fetchOpts.Version = tag
+			resolved.fetchOpts.ReleaseTagPrefix = laneFetchPrefix(tag)
 		}
 	}
 
@@ -283,19 +284,6 @@ func (root *installCmd) shouldPin(resolved *resolvedFetchRequest) (bool, error) 
 		return false, nil
 	}
 	return err == nil, err
-}
-
-// discoverReleasePrefix picks the release lane to install from the lanes the
-// source publishes. It returns "" when lane discovery found nothing.
-func discoverReleasePrefix(resolved *resolvedFetchRequest, forcedProvider string, nonInteractive bool) (string, error) {
-	options, err := discoverInstallableReleasePrefixes(resolved.url, forcedProvider, resolved.fetchOpts)
-	if err != nil {
-		return "", err
-	}
-	if len(options) == 0 {
-		return "", nil
-	}
-	return selectReleasePrefix(options, nonInteractive)
 }
 
 // updateExisting reinstalls the managed binary this request resolved to.

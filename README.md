@@ -152,7 +152,7 @@ jobs:
 
 `bin browse` shows or selects from a provider's recent releases using asset metadata only; it does not download or validate release payloads. See the [CLI reference](docs/cli.md#search-and-browse) for exact-tag selection, non-interactive listing, and provider details.
 
-**Tips**: if `bin` cannot determine the intended product, try `bin install -a` to show all compatible options for the current platform without product scoring.
+**Tips**: if `bin` cannot tell which tool you want, or picks another one, try `bin install -a` to show all compatible options for the current platform without scoring.
 For commands that target managed binaries (for example `update`/`outdated`/`ensure`), you can use a unique prefix (like `uni`) and `bin` will suggest a matching managed name.
 `bin list` shows whether an entry is managed as a direct `binary` or a `system-package:<type>` install.
 
@@ -163,7 +163,7 @@ When a release publishes multiple installable tools, `bin install` now selects b
 - The selected logical tool is persisted and reused by `bin update` and `bin ensure`, so later runs keep fetching the same sibling tool.
 - Alias behavior is supported for repos that publish `*-cli` assets: requesting `weave` can resolve to `weave-cli` when no exact `weave` tool exists, while distinct tools like `weave-driver` remain separate.
 - Downloaded release assets must resolve to a native executable, a shebang script, or an executable archive entry. Libraries, wheels, metadata, and ordinary source files are not installed as binaries.
-- Repositories with multiple release lanes prompt for one lane and fail in non-interactive mode; use an explicit release URL to select a lane.
+- An install without a version tracks the release lane (the tag prefix, such as `v` or `rc`) of the source's latest release, falling back to the newest listed release with an asset for your platform; use an explicit release URL to select another lane.
 
 When installing multiple repos in one command, custom paths are not supported. Use either `bin install <repo> [path]` for a single repo or `bin install <repo>...` for many repos.
 

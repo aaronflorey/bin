@@ -383,6 +383,32 @@ func TestChecksumBindingIgnoresManifestsOfOtherAlgorithms(t *testing.T) {
 	}
 }
 
+func TestChecksumBindingAcceptsSHA256FileNamedAfterRelease(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	for target, checksumName := range map[string]string{
+		"jwt-linux.tar.gz":         "jwt-linux.sha256",
+		"spotify-tui-linux.tar.gz": "spotify-tui-linux.sha256",
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(hash + "  " + target + "\n"))
+		}))
+		defer server.Close()
+		binding := checksumBindingForAsset(target, []*assets.Asset{{Name: target}, {Name: checksumName, URL: server.URL}}, nil)
+		if binding.Failure != nil || binding.Expected == nil || binding.Expected.Hash != hash {
+			t.Errorf("%s: binding = %#v", checksumName, binding)
+		}
+		sha512Name := strings.TrimSuffix(checksumName, ".sha256") + ".sha512"
+		binding = checksumBindingForAsset(target, []*assets.Asset{{Name: target}, {Name: sha512Name, URL: server.URL}}, nil)
+		if binding.Failure != nil || binding.Expected != nil {
+			t.Errorf("%s: binding = %#v, want no checksum", sha512Name, binding)
+		}
+		parsed := parseManifestWithTargetCandidate(hash+"  "+target+"\n", checksumManifestRequest{Target: target, Manifest: sha512Name})
+		if failureReason(parsed) != checksumUnsupportedAlgorithmFailure {
+			t.Errorf("%s: parsed = %#v, want an unsupported algorithm", sha512Name, parsed)
+		}
+	}
+}
+
 func TestChecksumExpectationIsNotAFailure(t *testing.T) {
 	hash := strings.Repeat("f", 64)
 	expected := parseManifestWithTargetCandidate(hash, checksumManifestRequest{Target: "tool", Manifest: "tool.sha256"})

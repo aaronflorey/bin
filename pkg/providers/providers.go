@@ -85,6 +85,9 @@ type ReleaseInfo struct {
 	URL         string
 	Assets      []string
 	PublishedAt *time.Time
+	// Prerelease is the provider's own flag; it stays false where the provider
+	// has none.
+	Prerelease bool
 }
 
 type FetchOpts struct {

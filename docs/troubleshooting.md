@@ -109,15 +109,15 @@ bin install --system-package --package-type dmg github.com/getpaseo/paseo Paseo
 
 `bin` intentionally rejects Windows `.exe` installers when you are installing on macOS or Linux.
 
-## `multiple compatible products found`
+## `ambiguous_product` / `multiple matches found`
 
 **Cause**
 
-- The release contains several current-platform tools and `bin` will not choose one alphabetically.
+- The release contains several current-platform tools whose names are equally close to the requested one, and `bin` will not choose one alphabetically.
 
 **Fix**
 
-Run with `--all` to inspect compatible choices, then pass the exact asset with `--select`. In CI, always provide `--select` for an ambiguous multi-product release.
+Run with `--all` to inspect compatible choices, then pass the exact asset with `--select`. In CI, always provide `--select` for an ambiguous multi-tool release.
 
 ## `selected payload ... is not executable`
 
