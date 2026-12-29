@@ -29,6 +29,7 @@
 | Run Action tests | `node --test action/setup.test.js` | After changes under `action/` or `action.yml` |
 | Lint staged / all files | `mise run lint` / `mise run lint-all` (`hk check`) | After edits; runs the `hk.pkl` linters, including `gofmt`, `golangci-lint` formatting and `go mod tidy` |
 | Format staged / all files | `mise run fmt` / `mise run fmt-all` (`hk fix`) | Only when checks report drift |
+| Evaluate asset selection | `mise run selection-eval` | After asset-selection changes; needs network access and `GITHUB_TOKEN` |
 | Coverage | `mise run coverage` | When coverage inspection is useful; writes `coverage.out` |
 | Vet | `go vet ./...` (also `GOOS=windows`, `GOOS=darwin`) | After Go edits, especially to platform files |
 | Lint rules | `golangci-lint run ./...` | Before final handoff; CI runs it with `.golangci.yml` |

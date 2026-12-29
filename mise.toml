@@ -43,3 +43,12 @@ run = "go test -race ./..."
 [tasks.coverage]
 description = "Run tests with coverage profile"
 run = "go test -coverprofile=coverage.out ./..."
+
+[tasks.selection-eval]
+description = "Evaluate asset selection on a fresh sample of GitHub releases"
+run = """
+sample="$(mktemp)"
+trap 'rm -f "$sample"' EXIT
+node .github/scripts/release-sample.mjs "$sample"
+BIN_SELECTION_SAMPLE="$sample" go test ./pkg/assets -run '^TestSelectionEval$' -count=1 -v
+"""

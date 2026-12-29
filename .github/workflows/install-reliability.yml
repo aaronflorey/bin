@@ -11,7 +11,7 @@ permissions:
 jobs:
   release-discovery:
     name: inspect ten fresh releases
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -39,6 +39,32 @@ jobs:
         with:
           path: .reliability-seen
           key: install-reliability-seen-${{ github.run_id }}
+
+  selection-eval:
+    name: evaluate asset selection
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - name: Sample fresh public releases
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-sample.mjs "$RUNNER_TEMP/release-sample.json"
+      - name: Evaluate asset selection
+        shell: bash
+        env:
+          BIN_SELECTION_SAMPLE: ${{ runner.temp }}/release-sample.json
+        run: |
+          status=0
+          go test ./pkg/assets -run '^TestSelectionEval$' -count=1 -v | tee "$RUNNER_TEMP/selection-eval.log" || status=$?
+          sed -n 's/.*: summary /- /p' "$RUNNER_TEMP/selection-eval.log" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   tart-app-smoke:
     name: Tart 2.43.0 app install smoke
