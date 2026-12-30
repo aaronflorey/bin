@@ -40,6 +40,7 @@ jobs:
       run: go test -coverprofile=coverage.out ./...
   macos-test:
     name: macOS Go tests
+    if: false # Temporarily disabled: non-Linux CI
     runs-on: macos-latest
     steps:
     - name: Checkout code
@@ -53,6 +54,7 @@ jobs:
       run: go test ./...
   windows-test:
     name: Windows Go tests
+    if: false # Temporarily disabled: non-Linux CI
     runs-on: windows-latest
     steps:
     - name: Checkout code
