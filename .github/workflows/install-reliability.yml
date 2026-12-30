@@ -68,6 +68,7 @@ jobs:
 
   tart-app-smoke:
     name: Tart 2.43.0 app install smoke
+    if: false # Temporarily disabled: non-Linux CI
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
