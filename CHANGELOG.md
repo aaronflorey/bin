@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.1](https://github.com/aaronflorey/bin/compare/v2.10.0...v2.10.1) (2026-12-30)
+
+
+### Bug Fixes
+
+* **assets:** install the latest release and fall back when an asset is not runnable ([1c22d01](https://github.com/aaronflorey/bin/commit/1c22d01463a4b822f6a311ce6f73356ca3524a4b))
+
 ## [2.10.0](https://github.com/aaronflorey/bin/compare/v2.9.0...v2.10.0) (2026-12-29)
 
 
