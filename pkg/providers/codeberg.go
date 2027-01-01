@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"code.gitea.io/sdk/gitea"
@@ -13,11 +14,14 @@ import (
 	"github.com/caarlos0/log"
 )
 
-// forgeUserAgent identifies bin to the Codeberg API, which answers 403 to Go's
-// default User-Agent.
+// forgeUserAgent identifies bin to Gitea-compatible APIs. Codeberg answers 403
+// to Go's default User-Agent.
 const forgeUserAgent = "bin"
 
+// codeberg serves Codeberg and other Forgejo instances, which share one API.
 type codeberg struct {
+	id     string
+	name   string
 	client *gitea.Client
 	owner  string
 	repo   string
@@ -58,7 +62,7 @@ func (c *codeberg) Fetch(opts *FetchOpts) (*File, error) {
 	if err != nil {
 		return nil, err
 	}
-	log.Debugf("Loaded Codeberg release %q for %s/%s with %d attachments", release.TagName, c.owner, c.repo, len(release.Attachments))
+	log.Debugf("Loaded %s release %q for %s/%s with %d attachments", c.name, release.TagName, c.owner, c.repo, len(release.Attachments))
 
 	candidates := make([]*assets.Asset, 0, len(release.Attachments))
 	for _, a := range release.Attachments {
@@ -66,7 +70,7 @@ func (c *codeberg) Fetch(opts *FetchOpts) (*File, error) {
 	}
 
 	return fetchReleaseAsset(opts, releaseFetch{
-		provider:    "Codeberg",
+		provider:    c.name,
 		repo:        c.owner + "/" + c.repo,
 		name:        c.repo,
 		version:     release.TagName,
@@ -94,7 +98,7 @@ func (c *codeberg) ListReleases(limit int) ([]*ReleaseInfo, error) {
 }
 
 func (c *codeberg) GetID() string {
-	return idCodeberg
+	return c.id
 }
 
 func codebergPublishedAt(release *gitea.Release) *time.Time {
@@ -115,16 +119,26 @@ func codebergReleaseInfo(release *gitea.Release) *ReleaseInfo {
 	}
 }
 
-// newCodeberg builds the client without contacting the server.
 func newCodeberg(u *url.URL, httpClient *http.Client) (Provider, error) {
+	return newForge(u, idCodeberg, "Codeberg", os.Getenv("CODEBERG_TOKEN"), httpClient)
+}
+
+// newForgejo serves any Forgejo host. It never reads CODEBERG_TOKEN, which
+// would send that credential to another host.
+func newForgejo(u *url.URL, httpClient *http.Client) (Provider, error) {
+	hostEnvVar := "FORGEJO_TOKEN_" + strings.ReplaceAll(u.Hostname(), ".", "_")
+	token := cmp.Or(os.Getenv(hostEnvVar), os.Getenv("FORGEJO_TOKEN"))
+	return newForge(u, idForgejo, "Forgejo", token, httpClient)
+}
+
+// newForge builds the client without contacting the server.
+func newForge(u *url.URL, id, name, token string, httpClient *http.Client) (Provider, error) {
 	segments := providerPathSegments(u)
 	if len(segments) < 2 {
-		return nil, fmt.Errorf("error parsing Codeberg URL %s, can't find owner and repo", u.String())
+		return nil, fmt.Errorf("error parsing %s URL %s, can't find owner and repo", name, u.String())
 	}
 
 	tag := releaseTagFromSegments(segments)
-
-	token := os.Getenv("CODEBERG_TOKEN")
 
 	baseURL := fmt.Sprintf("https://%s/", u.Host)
 
@@ -139,8 +153,8 @@ func newCodeberg(u *url.URL, httpClient *http.Client) (Provider, error) {
 	}
 	client, err := gitea.NewClient(baseURL, options...)
 	if err != nil {
-		return nil, fmt.Errorf("error initializing Codeberg client: %w", err)
+		return nil, fmt.Errorf("error initializing %s client: %w", name, err)
 	}
 
-	return &codeberg{client: client, owner: segments[0], repo: segments[1], tag: tag, token: token}, nil
+	return &codeberg{id: id, name: name, client: client, owner: segments[0], repo: segments[1], tag: tag, token: token}, nil
 }

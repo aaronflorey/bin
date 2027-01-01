@@ -30,7 +30,7 @@
 | `completion <shell>` | Generate a completion script for `bin` itself | This is Cobra's built-in singular command, not managed-tool completion sync. |
 | `inspect` | Resolve a supported release or generic-URL source read-only and report artifact decisions | Requires `--json`, which is the only supported output and writes the stable automation report to stdout. Never prompts, runs no hooks, package managers, or completion work, and rejects effectful Docker, Go-install, and forced non-release providers without creating config, cache, log, or install state. |
 | `search <query>...` | Search GitHub repository metadata | Prints up to the first 20 results with name, stars, description, and a `browse` hint. |
-| `browse <source>` | Browse recent releases without installing | Supports GitHub, GitLab, and Codeberg release-history providers; compatible assets are determined from metadata only. |
+| `browse <source>` | Browse recent releases without installing | Supports GitHub, GitLab, Codeberg, and Forgejo release-history providers; compatible assets are determined from metadata only. |
 | `version` | Print the `bin` version | Useful for installation checks. |
 
 ## Notes
@@ -69,8 +69,8 @@ Each result includes the repository name, star count, description, and a
 `bin browse` command. Search ranks repositories, not installable binaries; a
 result is not a guarantee that it publishes a compatible release.
 
-`browse` reads release history from GitHub, GitLab, or Codeberg (including a
-forced provider for custom hosts):
+`browse` reads release history from GitHub, GitLab, Codeberg, or Forgejo
+(including a forced provider for custom hosts):
 
 ```bash
 bin browse github.com/sharkdp/hyperfine
@@ -78,6 +78,7 @@ bin browse --version 'v1.19.0' github.com/sharkdp/hyperfine
 bin browse --non-interactive github.com/sharkdp/hyperfine
 bin browse github.com/sharkdp/hyperfine > hyperfine-releases.txt
 bin browse --provider gitlab gitlab.com/group/project
+bin browse --provider forgejo git.example.com/owner/repo
 ```
 
 Without `--version`, an interactive terminal prompts to choose one release;

@@ -9,7 +9,7 @@
 | `main.go` | Program entry point and version metadata. |
 | `cmd/` | Cobra commands, command orchestration, lifecycle hooks, cache handling, and install/update/remove flows. |
 | `pkg/config/` | Persistent config file loading, path selection, hooks, and tracked binary metadata. |
-| `pkg/providers/` | Provider detection and fetch/update logic for GitHub, GitLab, Codeberg, Docker, HashiCorp, `go install`, and generic URLs. |
+| `pkg/providers/` | Provider detection and fetch/update logic for GitHub, GitLab, Codeberg, Forgejo, Docker, HashiCorp, `go install`, and generic URLs. |
 | `pkg/assets/` | Target-aware asset resolution, executable validation, archive selection, naming, and checksums. |
 | `pkg/systempackage/` | Package-artifact detection and normalization, and system package install, uninstall, and DMG and app-archive bundle handling. |
 | `pkg/binfs/` | Staged publication, rollback, and removal of installed binaries, with sudo escalation, and portable filename validation. |

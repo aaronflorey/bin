@@ -26,6 +26,7 @@ While this makes distribution easier, it creates challenges for updates and trac
   - [GitHub Releases](#github-releases)
   - [Gitlab Releases](#gitlab-releases)
   - [Codeberg Releases](#codeberg-releases)
+  - [Forgejo Releases](#forgejo-releases)
   - [Docker Images](#docker-images)
   - [Hashicorp Releases](#hashicorp-releases)
   - [Go Install](#go-install)
@@ -335,6 +336,29 @@ or explicit
 bin install --provider codeberg codeberg.org/custom/repo
 ```
 
+For self-hosted instances, use the [Forgejo provider](#forgejo-releases).
+
+### Forgejo Releases
+
+Forgejo provider finds releases on any [Forgejo](https://forgejo.org) instance served over HTTPS at the root of its host. [code.forgejo.org](https://code.forgejo.org) is detected automatically; other hosts need `--provider forgejo`.
+
+#### Configuration
+
+| Environment Variable       | Mandatory | Description                                                                                                                      |
+| -------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `FORGEJO_TOKEN_<hostname>` | no        | token for one host, with the dots in its name written as underscores (`FORGEJO_TOKEN_git_example_com`). Takes precedence over `FORGEJO_TOKEN` |
+| `FORGEJO_TOKEN`            | no        | token for any other Forgejo host. `CODEBERG_TOKEN` is never used by this provider                                                 |
+
+#### Usage
+
+```shell
+# a self-hosted instance
+bin install --provider forgejo git.example.com/owner/repo
+
+# a specific release
+bin install --provider forgejo git.example.com/owner/repo/releases/tag/v1.0.0
+```
+
 ### Docker Images
 
 Docker is also supported or any Docker client compatible runtime.
@@ -397,7 +421,7 @@ bin install goinstall://github.com/jrhouston/tfk8s@v0.1.8
 
 ### Generic URLs
 
-Use the generic provider for direct HTTP(S) download URLs that are not tied to GitHub/GitLab/Codeberg/HashiCorp.
+Use the generic provider for direct HTTP(S) download URLs that are not tied to GitHub/GitLab/Codeberg/Forgejo/HashiCorp.
 
 `bin` resolves metadata using `HEAD` (with a lightweight `GET` fallback when needed), then:
 

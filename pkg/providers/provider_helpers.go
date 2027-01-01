@@ -92,8 +92,8 @@ func hostIsOrSubdomain(host, target string) bool {
 	return host == target || strings.HasSuffix(host, "."+target)
 }
 
-// ReleaseTagFromURL returns the release tag a GitHub, GitLab or Codeberg URL
-// points at, or "" when source names no release or another provider handles it.
+// ReleaseTagFromURL returns the release tag a GitHub, GitLab, Codeberg or
+// Forgejo URL points at, or "" when source names no release or another provider handles it.
 func ReleaseTagFromURL(source, forced string) string {
 	id, u, err := detect(source, forced)
 	if err != nil || u == nil {
@@ -102,7 +102,7 @@ func ReleaseTagFromURL(source, forced string) string {
 	switch id {
 	case idGitLab:
 		return gitLabReleaseTagFromSegments(providerPathSegments(u))
-	case idGitHub, idCodeberg:
+	case idGitHub, idCodeberg, idForgejo:
 		return releaseTagFromSegments(providerPathSegments(u))
 	}
 	return ""

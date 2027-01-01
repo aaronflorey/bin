@@ -48,7 +48,7 @@ func newBrowseCmd() *browseCmd {
 	}
 	root.cmd = cmd
 	markReadOnly(cmd)
-	cmd.Flags().StringVarP(&root.opts.provider, "provider", "p", "", "Force a provider (github, gitlab, or codeberg)")
+	cmd.Flags().StringVarP(&root.opts.provider, "provider", "p", "", "Force a provider (github, gitlab, codeberg, or forgejo)")
 	cmd.Flags().StringVar(&root.opts.version, "version", "", "Show this release tag from the recent history")
 	cmd.Flags().BoolVar(&root.opts.nonInteractive, "non-interactive", false, "List recent releases without prompting")
 	return root
