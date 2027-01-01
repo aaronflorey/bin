@@ -13,6 +13,10 @@ import (
 	"github.com/caarlos0/log"
 )
 
+// forgeUserAgent identifies bin to the Codeberg API, which answers 403 to Go's
+// default User-Agent.
+const forgeUserAgent = "bin"
+
 type codeberg struct {
 	client *gitea.Client
 	owner  string
@@ -111,7 +115,8 @@ func codebergReleaseInfo(release *gitea.Release) *ReleaseInfo {
 	}
 }
 
-func newCodeberg(u *url.URL) (Provider, error) {
+// newCodeberg builds the client without contacting the server.
+func newCodeberg(u *url.URL, httpClient *http.Client) (Provider, error) {
 	segments := providerPathSegments(u)
 	if len(segments) < 2 {
 		return nil, fmt.Errorf("error parsing Codeberg URL %s, can't find owner and repo", u.String())
@@ -121,9 +126,14 @@ func newCodeberg(u *url.URL) (Provider, error) {
 
 	token := os.Getenv("CODEBERG_TOKEN")
 
-	baseURL := fmt.Sprintf("https://%s/", u.Hostname())
+	baseURL := fmt.Sprintf("https://%s/", u.Host)
 
-	options := []gitea.ClientOption{gitea.SetHTTPClient(newProviderHTTPClient())}
+	options := []gitea.ClientOption{
+		gitea.SetHTTPClient(httpClient),
+		gitea.SetUserAgent(forgeUserAgent),
+		// An empty version skips the SDK's server version checks.
+		gitea.SetGiteaVersion(""),
+	}
 	if token != "" {
 		options = append(options, gitea.SetToken(token))
 	}

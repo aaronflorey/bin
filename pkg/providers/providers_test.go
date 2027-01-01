@@ -49,7 +49,7 @@ func TestNewCodebergDownloadURLExtractsTagOnly(t *testing.T) {
 		t.Fatalf("parse url: %v", err)
 	}
 
-	p, err := newCodeberg(u)
+	p, err := newCodeberg(u, newProviderHTTPClient())
 	if err != nil {
 		t.Fatalf("newCodeberg returned error: %v", err)
 	}
