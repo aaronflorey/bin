@@ -74,7 +74,7 @@ func TestCodebergFetchRetainsScopedIntegrityRecords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := (&codeberg{client: client, owner: "acme", repo: "tool", tag: "v1"}).Fetch(&FetchOpts{AutoSelect: assetName})
+	file, err := (&codeberg{id: idCodeberg, name: "Codeberg", client: client, owner: "acme", repo: "tool", tag: "v1"}).Fetch(&FetchOpts{AutoSelect: assetName})
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}

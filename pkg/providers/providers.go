@@ -18,6 +18,7 @@ const (
 	idGitHub    = "github"
 	idGitLab    = "gitlab"
 	idCodeberg  = "codeberg"
+	idForgejo   = "forgejo"
 	idHashiCorp = "hashicorp"
 	idGeneric   = "generic"
 	idGoInstall = "goinstall"
@@ -179,7 +180,8 @@ var sources = []providerSource{
 	}},
 	{id: idGitHub, host: "github.com", proto: (*gitHub)(nil), build: func(_ string, u *url.URL) (Provider, error) { return newGitHub(u) }},
 	{id: idGitLab, host: "gitlab.com", proto: (*gitLab)(nil), build: func(_ string, u *url.URL) (Provider, error) { return newGitLab(u) }},
-	{id: idCodeberg, host: "codeberg.org", proto: (*codeberg)(nil), build: func(_ string, u *url.URL) (Provider, error) { return newCodeberg(u) }},
+	{id: idCodeberg, host: "codeberg.org", proto: (*codeberg)(nil), build: func(_ string, u *url.URL) (Provider, error) { return newCodeberg(u, newProviderHTTPClient()) }},
+	{id: idForgejo, host: "code.forgejo.org", proto: (*codeberg)(nil), build: func(_ string, u *url.URL) (Provider, error) { return newForgejo(u, newProviderHTTPClient()) }},
 	{id: idHashiCorp, host: "releases.hashicorp.com", proto: (*hashiCorp)(nil), build: func(_ string, u *url.URL) (Provider, error) { return newHashiCorp(u) }},
 	{id: idGeneric, proto: (*genericURL)(nil), build: func(_ string, u *url.URL) (Provider, error) { return newGenericURL(u), nil }},
 }
